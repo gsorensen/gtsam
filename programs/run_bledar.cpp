@@ -86,11 +86,13 @@ struct Options {
   // vibration. A single value on the CLI sets all three axes.
   Eigen::Vector3d acc_noise_scaling = Eigen::Vector3d::Constant(33.0);
   Eigen::Vector3d gyro_noise_scaling = Eigen::Vector3d::Constant(100.0);
-  // Site for the local normal gravity (WGS84). Defaults: base-station mean
-  // NAV_PVT (flight_089): lat 63.3968003 deg, height above ellipsoid 137.938 m.
-  // The UAV flies at 138-218 m; over that range g changes by < 0.025 mg.
-  double latitude_deg = 63.3968003;
-  double ellipsoid_height = 137.938;  // [m]
+  // Site for the local normal gravity (WGS84). Defaults: UAV moving-base
+  // NAV_PVT (drone flight_088, sensor_0) mean over the static window before
+  // take-off (5.1-238.1 s): lat 63.3968001 deg, height above ellipsoid
+  // 138.940 m. The static calibration uses this g. In flight the UAV is at
+  // 139-218 m; over that range g changes by < 0.025 mg.
+  double latitude_deg = 63.3968001;
+  double ellipsoid_height = 138.940;  // [m]
   double gravity = 0.0;  // [m/s^2], computed in main() from the two values above
   // Static turn-on bias pre-calibration from the motors-off window, subtracted
   // from the IMU before preintegration. calib_t1 <= calib_t0 -> auto-detect.
@@ -150,9 +152,9 @@ static void print_usage(const char* prog) {
       << "  --acc-noise-scaling <s|sx,sy,sz>   (default 33)\n"
       << "  --gyro-noise-scaling <s|sx,sy,sz>  (default 100)\n"
       << "  --latitude <deg>            site latitude for local gravity\n"
-      << "                              (default 63.3968003)\n"
+      << "                              (default 63.3968001)\n"
       << "  --ellipsoid-height <m>      site height above the WGS84 ellipsoid\n"
-      << "                              (default 137.938)\n"
+      << "                              (default 138.940)\n"
       << "  --static-calib {on|off}     subtract static turn-on bias (default on)\n"
       << "  --calib-window <t0,t1>      static window [s] (default: auto,\n"
       << "                              motors-off period before take-off)\n"
