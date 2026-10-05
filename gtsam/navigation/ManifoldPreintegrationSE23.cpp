@@ -345,8 +345,9 @@ void ManifoldPreintegrationSE23<Bias>::update(
 
 //------------------------------------------------------------------------------
 // biasCorrectedDelta
-//   xi = Log(deltaXij_) + J_bias * (bias_i - biasHat_)
-// where J_bias is assembled from the tracked 3x3 blocks with row order
+//   xi = Log(deltaXij_ * Exp(J_bias * (bias_i - biasHat_)))
+// i.e. a right-composed (left-invariant) correction, Brossard Eq. (67), where
+// J_bias is assembled from the tracked 3x3 blocks with row order
 // [theta, nu, rho] and col order [acc, gyro].
 //------------------------------------------------------------------------------
 template <typename Bias>
