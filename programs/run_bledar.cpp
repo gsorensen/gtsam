@@ -86,9 +86,12 @@ struct Options {
   // vibration. A single value on the CLI sets all three axes.
   Eigen::Vector3d acc_noise_scaling = Eigen::Vector3d::Constant(33.0);
   Eigen::Vector3d gyro_noise_scaling = Eigen::Vector3d::Constant(100.0);
-  // Local gravity [m/s^2]: normal gravity near the flight site (~63.39 N,
-  // ~100 m). Standard g0 is only used for unit conversion (mg).
-  double gravity = 9.8214;
+  // Site for the local normal gravity (WGS84). Defaults: base-station mean
+  // NAV_PVT (flight_089): lat 63.3968003 deg, height above ellipsoid 137.938 m.
+  // The UAV flies at 138-218 m; over that range g changes by < 0.025 mg.
+  double latitude_deg = 63.3968003;
+  double ellipsoid_height = 137.938;  // [m]
+  double gravity = 0.0;  // [m/s^2], computed in main() from the two values above
   // Static turn-on bias pre-calibration from the motors-off window, subtracted
   // from the IMU before preintegration. calib_t1 <= calib_t0 -> auto-detect.
   bool static_calib = true;
@@ -146,7 +149,10 @@ static void print_usage(const char* prog) {
       << "  --output-dir <path>         result CSV directory\n"
       << "  --acc-noise-scaling <s|sx,sy,sz>   (default 33)\n"
       << "  --gyro-noise-scaling <s|sx,sy,sz>  (default 100)\n"
-      << "  --gravity <m/s^2>           local gravity (default 9.8214)\n"
+      << "  --latitude <deg>            site latitude for local gravity\n"
+      << "                              (default 63.3968003)\n"
+      << "  --ellipsoid-height <m>      site height above the WGS84 ellipsoid\n"
+      << "                              (default 137.938)\n"
       << "  --static-calib {on|off}     subtract static turn-on bias (default on)\n"
       << "  --calib-window <t0,t1>      static window [s] (default: auto,\n"
       << "                              motors-off period before take-off)\n"
@@ -156,6 +162,19 @@ static void print_usage(const char* prog) {
       << "  --bias-scaling-gyro <s>     gyro bias sigma only (default 1)\n"
       << "  --use-music                 use the _root dataset variant\n"
       << "  -h, --help\n";
+}
+
+// WGS84 normal gravity [m/s^2] at geodetic latitude lat [rad] and height h [m]
+// above the ellipsoid: Somigliana closed form on the ellipsoid, then the
+// second-order height correction (NIMA TR8350.2, Eq. 4-1 and 4-3).
+static double normal_gravity_wgs84(double lat, double h) {
+  const double a = 6378137.0, f = 1.0 / 298.257223563;
+  const double ge = 9.7803253359, k = 0.00193185265241;
+  const double e2 = 0.00669437999013, m = 0.00344978650684;
+  const double s2 = std::sin(lat) * std::sin(lat);
+  const double g0 = ge * (1.0 + k * s2) / std::sqrt(1.0 - e2 * s2);
+  return g0 * (1.0 - 2.0 / a * (1.0 + f + m - 2.0 * f * s2) * h +
+               3.0 * h * h / (a * a));
 }
 
 // "s" -> (s, s, s); "sx,sy,sz" -> per axis.
@@ -269,9 +288,12 @@ static bool parse_args(int argc, char** argv, Options& o) {
         std::cerr << "--gyro-noise-scaling expects s or sx,sy,sz\n";
         return false;
       }
-    } else if (a == "--gravity") {
-      if (!need(i, "--gravity")) return false;
-      o.gravity = std::stod(argv[++i]);
+    } else if (a == "--latitude") {
+      if (!need(i, "--latitude")) return false;
+      o.latitude_deg = std::stod(argv[++i]);
+    } else if (a == "--ellipsoid-height") {
+      if (!need(i, "--ellipsoid-height")) return false;
+      o.ellipsoid_height = std::stod(argv[++i]);
     } else if (a == "--static-calib") {
       if (!need(i, "--static-calib")) return false;
       std::string v = argv[++i];
@@ -1075,8 +1097,12 @@ int main(int argc, char** argv) {
 
   auto data = load_data(opts.base_path);
   if (!data) return 1;
-  printf("Loaded %zu samples | gravity %.5f m/s^2\n", data->t.size(),
-         opts.gravity);
+  opts.gravity =
+      normal_gravity_wgs84(opts.latitude_deg * M_PI / 180.0,
+                           opts.ellipsoid_height);
+  printf("Loaded %zu samples | gravity %.6f m/s^2 (lat %.5f deg, h_ell %.2f m)\n",
+         data->t.size(), opts.gravity, opts.latitude_deg,
+         opts.ellipsoid_height);
   if (opts.static_calib &&
       !static_calibrate(*data, opts.gravity, opts.calib_t0, opts.calib_t1))
     return 1;
