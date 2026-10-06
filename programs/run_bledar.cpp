@@ -98,6 +98,22 @@ struct Options {
   // from the IMU before preintegration. calib_t1 <= calib_t0 -> auto-detect.
   bool static_calib = true;
   double calib_t0 = 0.0, calib_t1 = 0.0;
+  // Earth rate (test option). On: subtract R_nb^T * w_ie^n from the gyro for
+  // each sample (R_nb from the current estimate) and from the static gyro mean
+  // (R_nb from the static attitude).
+  bool earth_rate = false;
+  // Initial attitude: identity, or the static attitude (roll/pitch from
+  // levelling, yaw from the dual-antenna baseline). The prior sigma is the same
+  // for both.
+  bool init_attitude_static = false;
+  // Yaw of the dual-antenna baseline (moving base -> rover) in the body frame
+  // [deg]. Measured in flight against the estimated attitude: -17.8 deg.
+  double baseline_body_yaw_deg = -17.8;
+  // Bias prior sigmas. Negative: built-in default (calibration on: gyro 4 deg/h,
+  // accel x/y 0.1 m/s^2, accel z 0.01 m/s^2; off: 0.5 deg/s, 0.1 m/s^2).
+  double bias_prior_gyro_degh = -1.0;
+  double bias_prior_acc_xy_mg = -1.0;
+  double bias_prior_acc_z_mg = -1.0;
   // Inflate the datasheet-true stationary bias sigma, per sensor (1 = true).
   double bias_scaling_acc = 1.0;
   double bias_scaling_gyro = 1.0;
@@ -158,6 +174,17 @@ static void print_usage(const char* prog) {
       << "  --static-calib {on|off}     subtract static turn-on bias (default on)\n"
       << "  --calib-window <t0,t1>      static window [s] (default: auto,\n"
       << "                              motors-off period before take-off)\n"
+      << "  --earth-rate {on|off}       subtract the earth rate from the gyro\n"
+      << "                              (default off)\n"
+      << "  --init-attitude {identity|static}  initial attitude value\n"
+      << "                              (default identity)\n"
+      << "  --baseline-body-yaw <deg>   dual-antenna baseline yaw in the body\n"
+      << "                              frame (default -17.8)\n"
+      << "  --bias-prior-gyro <deg/h>   gyro bias prior sigma (default 4 with\n"
+      << "                              static calib, 1800 without)\n"
+      << "  --bias-prior-acc-xy <mg>    accel x/y bias prior sigma (default 10.2)\n"
+      << "  --bias-prior-acc-z <mg>     accel z bias prior sigma (default 1.02\n"
+      << "                              with static calib, 10.2 without)\n"
       << "  --bias-scaling <s>          inflate datasheet bias sigma, acc and\n"
       << "                              gyro alike (default 1)\n"
       << "  --bias-scaling-acc <s>      accel bias sigma only (default 1)\n"
@@ -177,6 +204,12 @@ static double normal_gravity_wgs84(double lat, double h) {
   const double g0 = ge * (1.0 + k * s2) / std::sqrt(1.0 - e2 * s2);
   return g0 * (1.0 - 2.0 / a * (1.0 + f + m - 2.0 * f * s2) * h +
                3.0 * h * h / (a * a));
+}
+
+// Earth rotation rate in NED [rad/s] at geodetic latitude lat [deg].
+static Eigen::Vector3d earth_rate_ned(double lat_deg) {
+  const double we = 7.292115e-5, lat = lat_deg * M_PI / 180.0;
+  return Eigen::Vector3d(we * std::cos(lat), 0.0, -we * std::sin(lat));
 }
 
 // "s" -> (s, s, s); "sx,sy,sz" -> per axis.
@@ -302,6 +335,30 @@ static bool parse_args(int argc, char** argv, Options& o) {
       if (v == "on") o.static_calib = true;
       else if (v == "off") o.static_calib = false;
       else { std::cerr << "Unknown --static-calib " << v << "\n"; return false; }
+    } else if (a == "--earth-rate") {
+      if (!need(i, "--earth-rate")) return false;
+      std::string v = argv[++i];
+      if (v == "on") o.earth_rate = true;
+      else if (v == "off") o.earth_rate = false;
+      else { std::cerr << "Unknown --earth-rate " << v << "\n"; return false; }
+    } else if (a == "--init-attitude") {
+      if (!need(i, "--init-attitude")) return false;
+      std::string v = argv[++i];
+      if (v == "static") o.init_attitude_static = true;
+      else if (v == "identity") o.init_attitude_static = false;
+      else { std::cerr << "Unknown --init-attitude " << v << "\n"; return false; }
+    } else if (a == "--baseline-body-yaw") {
+      if (!need(i, "--baseline-body-yaw")) return false;
+      o.baseline_body_yaw_deg = std::stod(argv[++i]);
+    } else if (a == "--bias-prior-gyro") {
+      if (!need(i, "--bias-prior-gyro")) return false;
+      o.bias_prior_gyro_degh = std::stod(argv[++i]);
+    } else if (a == "--bias-prior-acc-xy") {
+      if (!need(i, "--bias-prior-acc-xy")) return false;
+      o.bias_prior_acc_xy_mg = std::stod(argv[++i]);
+    } else if (a == "--bias-prior-acc-z") {
+      if (!need(i, "--bias-prior-acc-z")) return false;
+      o.bias_prior_acc_z_mg = std::stod(argv[++i]);
     } else if (a == "--calib-window") {
       if (!need(i, "--calib-window")) return false;
       if (std::sscanf(argv[++i], "%lf,%lf", &o.calib_t0, &o.calib_t1) != 2) {
@@ -392,6 +449,11 @@ struct Data {
   std::vector<Eigen::Vector3d> f_m, w_m;
   std::vector<int> rtk_idx;
   std::vector<Eigen::Vector3d> z_rtk;  // RTK position (NED)
+  // Dual-antenna baseline vector, moving base -> rover (NED) [m]; zero if none.
+  std::vector<Eigen::Vector3d> baseline;
+  // Static attitude from static_calibrate() (levelling + baseline yaw).
+  bool have_R_static = false;
+  gtsam::Rot3 R_static;
   std::vector<int> df_idx;
   std::vector<double> df_azi, df_ele;
   std::vector<int> cs_idx;
@@ -413,7 +475,9 @@ static std::optional<Data> load_data(const std::string& base_path);
 //          indistinguishable from tilt when static, so it is left to the filter.
 // Window: [t0, t1] if t1 > t0, else auto -- from the start until 5 s before the
 // first 1 s block whose gyro std exceeds 5x the median of the first 30 blocks.
-static bool static_calibrate(Data& d, double g, double t0, double t1) {
+static bool static_calibrate(Data& d, double g, double t0, double t1,
+                             const Eigen::Vector3d& w_ie_n, bool earth_rate,
+                             double baseline_body_yaw) {
   const size_t N = d.t.size();
   if (!(t1 > t0)) {
     std::vector<double> sd;
@@ -443,12 +507,17 @@ static bool static_calibrate(Data& d, double g, double t0, double t1) {
     t1 = (k < sd.size() ? d.t[start[k]] : d.t.back()) - 5.0;
   }
   Eigen::Vector3d fs = Eigen::Vector3d::Zero(), ws = Eigen::Vector3d::Zero();
-  size_t n = 0;
+  Eigen::Vector3d bs = Eigen::Vector3d::Zero();
+  size_t n = 0, nb = 0;
   for (size_t i = 0; i < N; ++i)
     if (d.t[i] >= t0 && d.t[i] <= t1) {
       fs += d.f_m[i];
       ws += d.w_m[i];
       ++n;
+      if (d.baseline[i].norm() > 0.0) {
+        bs += d.baseline[i];
+        ++nb;
+      }
     }
   if (t1 - t0 < 30.0 || n == 0) {
     std::cerr << "static_calibrate: static window [" << t0 << ", " << t1
@@ -457,7 +526,22 @@ static bool static_calibrate(Data& d, double g, double t0, double t1) {
   }
   fs /= static_cast<double>(n);
   ws /= static_cast<double>(n);
-  const Eigen::Vector3d b_g = ws;
+  // Static attitude: roll/pitch from levelling (f_b = -R^T g_n), yaw from the
+  // dual-antenna baseline (yaw_n(baseline) - yaw_b(baseline)).
+  const double roll = std::atan2(-fs(1), -fs(2));
+  const double pitch = std::atan2(fs(0), std::hypot(fs(1), fs(2)));
+  double yaw = 0.0;
+  if (nb > 0) {
+    bs /= static_cast<double>(nb);
+    yaw = std::atan2(bs(1), bs(0)) - baseline_body_yaw;
+  } else {
+    std::cerr << "static_calibrate: no baseline in the static window, yaw = 0\n";
+  }
+  d.R_static = gtsam::Rot3::Ypr(yaw, pitch, roll);
+  d.have_R_static = true;
+  // Gyro bias: static mean, without the earth rate if it is modelled.
+  const Eigen::Vector3d w_ie_b = d.R_static.unrotate(w_ie_n);
+  const Eigen::Vector3d b_g = earth_rate ? Eigen::Vector3d(ws - w_ie_b) : ws;
   const Eigen::Vector3d b_a = (fs.norm() - g) * fs.normalized();
   for (size_t i = 0; i < N; ++i) {
     d.f_m[i] -= b_a;
@@ -470,6 +554,11 @@ static bool static_calibrate(Data& d, double g, double t0, double t1) {
          b_g(1) * r2dh, b_g(2) * r2dh);
   printf("  accel bias [mg]    = [%.3f %.3f %.3f] (along gravity only)\n",
          b_a(0) / mg, b_a(1) / mg, b_a(2) / mg);
+  printf("  static attitude [deg] roll %.2f pitch %.2f yaw %.2f (baseline n=%zu)\n",
+         roll * 180 / M_PI, pitch * 180 / M_PI, yaw * 180 / M_PI, nb);
+  if (earth_rate)
+    printf("  earth rate removed [deg/h] = [%.2f %.2f %.2f]\n", w_ie_b(0) * r2dh,
+           w_ie_b(1) * r2dh, w_ie_b(2) * r2dh);
   return true;
 }
 
@@ -495,11 +584,14 @@ static std::optional<Data> load_data(const std::string& base_path) {
   d.rtk_idx.assign(N, 0);
   d.z_rtk.assign(N, Eigen::Vector3d::Zero());
   auto rtk = read_csv(join(base_path, "rtk.csv"));
-  for (size_t i = 0; i < std::min(N, rtk.size()); ++i)
+  d.baseline.assign(N, Eigen::Vector3d::Zero());
+  for (size_t i = 0; i < std::min(N, rtk.size()); ++i) {
     if (rtk[i].size() >= 4 && rtk[i][0] != 0.0) {
       d.rtk_idx[i] = 1;
       d.z_rtk[i] << rtk[i][1], rtk[i][2], rtk[i][3];
     }
+    if (rtk[i].size() >= 7) d.baseline[i] << rtk[i][4], rtk[i][5], rtk[i][6];
+  }
 
   d.df_idx.assign(N, 0);
   d.df_azi.assign(N, 0.0);
@@ -606,6 +698,7 @@ void run_estimation(const Data& d, const Options& opts) {
   //   B = ASD_min / 0.664 ,  sigma_b^2 = 2 * B^2 * ln(2) / pi   (bias instab.).
   // ASD_min: gyro 0.325 deg/h (Fig 6-5), accel 0.04 mg (Fig 6-13, 10g unit).
   const double mg = g0 * 1e-3;
+  const Eigen::Vector3d w_ie_n = earth_rate_ned(opts.latitude_deg);  // [rad/s]
   const double B_gyro = 0.325 / 0.664;  // deg/h
   const double B_acc = 0.04 / 0.664;    // mg
   const double sig2_bg = 2.0 * B_gyro * B_gyro * std::log(2.0) / M_PI *
@@ -679,7 +772,9 @@ void run_estimation(const Data& d, const Options& opts) {
       gtsam::Point3(0.000, -23.243, 0.233)};
 
   // --- Initial state ---
-  gtsam::Rot3 R0 = gtsam::Rot3::Identity();
+  gtsam::Rot3 R0 = (opts.init_attitude_static && d.have_R_static)
+                       ? d.R_static
+                       : gtsam::Rot3::Identity();
   gtsam::Point3 p0 = gtsam::Point3::Zero();
   gtsam::Vector3 v0 = gtsam::Vector3::Zero();
   gtsam::Pose3 pose0(R0, p0);
@@ -690,9 +785,17 @@ void run_estimation(const Data& d, const Options& opts) {
   // a few deg/h (36 deg/h prior), accel z < 1 mg (1 mg). Accel x/y stays loose
   // (10 mg): tilt-ambiguous when static, and y shifts ~13 mg at take-off
   // (a 5 mg prior there raised the CB RMSE from 0.152 to 0.199 m).
-  const double A_acc_bias_xy = 0.1;
-  const double A_acc_bias_z = opts.static_calib ? 0.01 : 0.1;
-  const double A_gyro_bias = opts.static_calib ? deg2rad(0.01) : deg2rad(0.5);
+  // The flags override the defaults (mg and deg/h).
+  const double A_acc_bias_xy =
+      opts.bias_prior_acc_xy_mg >= 0 ? opts.bias_prior_acc_xy_mg * mg : 0.1;
+  const double A_acc_bias_z = opts.bias_prior_acc_z_mg >= 0
+                                  ? opts.bias_prior_acc_z_mg * mg
+                                  : (opts.static_calib ? 0.01 : 0.1);
+  // With static calibration the gyro residual is at most ~4 deg/h (datasheet).
+  const double A_gyro_bias =
+      opts.bias_prior_gyro_degh >= 0
+          ? deg2rad(opts.bias_prior_gyro_degh / 3600.0)
+          : (opts.static_calib ? deg2rad(4.0 / 3600.0) : deg2rad(0.5));
 
   BIAS prior_bias;
   if constexpr (std::is_same_v<BIAS, gtsam::imuBias::GaussMarkovBias>) {
@@ -817,7 +920,17 @@ void run_estimation(const Data& d, const Options& opts) {
       const double dt = d.t[idx] - d.t[idx - 1];
       accumulated_time += dt;
       const double t_now = d.t[idx];
-      preintegrated->integrateMeasurement(d.f_m[idx], d.w_m[idx], dt);
+      Eigen::Vector3d w_use = d.w_m[idx];
+      if (opts.earth_rate) {
+        // Body attitude now = state i composed with the preintegrated rotation.
+        gtsam::Rot3 R_now;
+        if constexpr (UseSE23)
+          R_now = prev_state.rotation() * preintegrated->deltaXij().rotation();
+        else
+          R_now = prev_state.attitude() * preintegrated->deltaRij();
+        w_use -= R_now.unrotate(w_ie_n);
+      }
+      preintegrated->integrateMeasurement(d.f_m[idx], w_use, dt);
 
       // Which measurements fire this tick. For pars/uwb we bootstrap with
       // GNSS (RTK) until switch_time, then hand over to the target aiding.
@@ -1106,7 +1219,9 @@ int main(int argc, char** argv) {
          data->t.size(), opts.gravity, opts.latitude_deg,
          opts.ellipsoid_height);
   if (opts.static_calib &&
-      !static_calibrate(*data, opts.gravity, opts.calib_t0, opts.calib_t1))
+      !static_calibrate(*data, opts.gravity, opts.calib_t0, opts.calib_t1,
+                        earth_rate_ned(opts.latitude_deg), opts.earth_rate,
+                        opts.baseline_body_yaw_deg * M_PI / 180.0))
     return 1;
 
   try {
