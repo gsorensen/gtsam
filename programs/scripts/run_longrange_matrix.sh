@@ -15,6 +15,8 @@
 #            Overleaf project to update the paper figures
 #   TEX_RELPATH  \includegraphics path prefix in figures_appendix.tex
 #            (default: the last folder name of FIG_DIR)
+#   TABLE_DIR  LaTeX table dir (default $OUT/tables); longrange_rmse_all.tex,
+#            longrange_rmse_outage.tex and longrange_pos_end.tex
 #   YLIM     plot y-limit mode: half (default) | err | end | max
 #   PLOTS    1 (default) | 0 to skip the plots
 #   PREC     significant decimals in the table (default 3)
@@ -27,6 +29,7 @@ case "$IMU" in fog|rlg) ;; *) echo "Unknown IMU: $IMU (expected fog|rlg)" >&2; e
 MC_RUNS="${MC_RUNS:-10}"
 OUT="${OUT:-$REPO/programs/scripts/results/longrange_$IMU}"
 FIG_DIR="${FIG_DIR:-$OUT/figures}"
+TABLE_DIR="${TABLE_DIR:-$OUT/tables}"
 YLIM="${YLIM:-half}"
 TEX_RELPATH="${TEX_RELPATH:-$(basename "$FIG_DIR")}"
 DATA_DIR="${DATA_DIR:-/Users/ghms/ws/ntnu/parnav_ins_simulator/data}"
@@ -66,11 +69,13 @@ for r in $(seq 1 "$MC_RUNS"); do
   done
 done
 
-python "$REPO/programs/scripts/longrange_table.py" "$MANIFEST" | tee "$OUT/rmse_longrange.tsv"
+python "$REPO/programs/scripts/longrange_table.py" "$MANIFEST" \
+  --latex-dir "$TABLE_DIR" | tee "$OUT/rmse_longrange.tsv"
 
 if [[ "${PLOTS:-1}" = 1 ]]; then
   mkdir -p "$FIG_DIR"
   python "$REPO/programs/scripts/plot_rmse_matrix_sigma.py" \
     "$PLOT_MANIFEST" "$FIG_DIR" --ylim "$YLIM" --tex-relpath "$TEX_RELPATH" >&2
 fi
-echo >&2 "Table in $OUT/rmse_longrange.tsv ; figures (run 01) in $FIG_DIR."
+echo >&2 "Table in $OUT/rmse_longrange.tsv, LaTeX tables in $TABLE_DIR ;"
+echo >&2 "figures (run 01) in $FIG_DIR."
