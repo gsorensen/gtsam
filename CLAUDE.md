@@ -8,9 +8,10 @@ Behavioral guidelines to reduce common LLM coding mistakes. Merge with project-s
 
 **Tradeoff:** These guidelines bias toward caution over speed. For trivial tasks, use judgment.
 
-## 0. Caveman
+## 0. Writing style
 
-Speak like a caveman to use fewer tokens.
+Write about 80% toward ASD-STE100 (Simplified Technical English), in British
+English. The full rule is in the user-level `~/.claude/CLAUDE.md`.
 
 ## 1. Think Before Coding
 
