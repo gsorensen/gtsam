@@ -110,7 +110,8 @@ struct Options {
   // [deg]. Measured in flight against the estimated attitude: -17.8 deg.
   double baseline_body_yaw_deg = -17.8;
   // Bias prior sigmas. Negative: built-in default (calibration on: gyro 4 deg/h,
-  // accel x/y 0.1 m/s^2, accel z 0.01 m/s^2; off: 0.5 deg/s, 0.1 m/s^2).
+  // accel x/y 50 mg, accel z 0.01 m/s^2; off: 0.5 deg/s, accel x/y 50 mg,
+  // accel z 0.1 m/s^2).
   double bias_prior_gyro_degh = -1.0;
   double bias_prior_acc_xy_mg = -1.0;
   double bias_prior_acc_z_mg = -1.0;
@@ -182,7 +183,7 @@ static void print_usage(const char* prog) {
       << "                              frame (default -17.8)\n"
       << "  --bias-prior-gyro <deg/h>   gyro bias prior sigma (default 4 with\n"
       << "                              static calib, 1800 without)\n"
-      << "  --bias-prior-acc-xy <mg>    accel x/y bias prior sigma (default 10.2)\n"
+      << "  --bias-prior-acc-xy <mg>    accel x/y bias prior sigma (default 50)\n"
       << "  --bias-prior-acc-z <mg>     accel z bias prior sigma (default 1.02\n"
       << "                              with static calib, 10.2 without)\n"
       << "  --bias-scaling <s>          inflate datasheet bias sigma, acc and\n"
@@ -781,17 +782,19 @@ void run_estimation(const Data& d, const Options& opts) {
   const double A_pos = 2.5, A_vel = 0.5, A_att_rp = deg2rad(180.0);
   const double A_pos_z = 5.0, A_yaw = deg2rad(180.0);
   // Bias prior. Without static calibration it must cover the full turn-on
-  // bias (~6 mg, ~200 deg/h); with it only the in-run residual remains: gyro
-  // a few deg/h (36 deg/h prior), accel z < 1 mg (1 mg). Accel x/y stays loose
-  // (10 mg): tilt-ambiguous when static, and y shifts ~13 mg at take-off
-  // (a 5 mg prior there raised the CB RMSE from 0.152 to 0.199 m).
-  // The flags override the defaults (mg and deg/h).
+  // bias (~6 mg, ~200 deg/h). With calibration only the in-run residual
+  // remains: gyro at most ~4 deg/h (datasheet), accel z < 1 mg (1 mg prior).
+  // Accel x/y: 50 mg (equal to a ~3 deg tilt). Levelling cannot separate tilt
+  // and horizontal bias in the static f (~48 mg), and y steps ~13 mg at
+  // take-off. The bias process noise is small, so this prior limits the bias
+  // for the full flight. 50 mg improved the GNSS-outage RMSE by ~60% against
+  // 10 mg. The flags override the defaults (mg and deg/h).
   const double A_acc_bias_xy =
-      opts.bias_prior_acc_xy_mg >= 0 ? opts.bias_prior_acc_xy_mg * mg : 0.1;
+      opts.bias_prior_acc_xy_mg >= 0 ? opts.bias_prior_acc_xy_mg * mg
+                                     : 50.0 * mg;
   const double A_acc_bias_z = opts.bias_prior_acc_z_mg >= 0
                                   ? opts.bias_prior_acc_z_mg * mg
                                   : (opts.static_calib ? 0.01 : 0.1);
-  // With static calibration the gyro residual is at most ~4 deg/h (datasheet).
   const double A_gyro_bias =
       opts.bias_prior_gyro_degh >= 0
           ? deg2rad(opts.bias_prior_gyro_degh / 3600.0)
