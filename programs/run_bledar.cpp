@@ -76,6 +76,8 @@ struct Options {
   Aiding aiding = Aiding::Gnss;
   Robust robust = Robust::None;
   double switch_time = 400.0;  // pars/uwb: bootstrap with GNSS until this [s]
+  // GNSS position noise sigma [m], horizontal (N, E) and vertical (D).
+  double gnss_sigma_h = 1.5, gnss_sigma_v = 3.0;
 
   std::string base_path =
       "/Users/ghms/ws/ntnu/parnav/ieee_fusion_cs_df_data/aiding_proper";
@@ -164,6 +166,8 @@ static void print_usage(const char* prog) {
          "(default 3600); cb uses both for\n"
       << "                             its Wiener PSD matched to GM at 1 s\n"
       << "  --aiding {gnss|pars|uwb}    aiding source (default gnss)\n"
+      << "  --gnss-sigma <h,v>          GNSS position sigma [m], N/E and D\n"
+      << "                              (default 1.5,3.0)\n"
       << "  --switch-time <s>           pars/uwb: GNSS bootstrap until <s>\n"
       << "                              then switch to pars/uwb (default 400)\n"
       << "  --robust {none|gm|tukey}    robust kernel (default none)\n"
@@ -277,6 +281,12 @@ static bool parse_args(int argc, char** argv, Options& o) {
       else if (v == "pars") o.aiding = Aiding::Pars;
       else if (v == "uwb") o.aiding = Aiding::Uwb;
       else { std::cerr << "Unknown --aiding " << v << "\n"; return false; }
+    } else if (a == "--gnss-sigma") {
+      if (!need(i, "--gnss-sigma")) return false;
+      if (std::sscanf(argv[++i], "%lf,%lf", &o.gnss_sigma_h, &o.gnss_sigma_v) != 2) {
+        std::cerr << "--gnss-sigma expects h,v\n";
+        return false;
+      }
     } else if (a == "--switch-time") {
       if (!need(i, "--switch-time")) return false;
       o.switch_time = std::stod(argv[++i]);
@@ -767,9 +777,9 @@ void run_estimation(
 
   // --- Measurement noise ---
   gtsam::Matrix3 R_GNSS_pos = gtsam::I_3x3;
-  R_GNSS_pos(0, 0) = 1.5 * 1.5;
-  R_GNSS_pos(1, 1) = 1.5 * 1.5;
-  R_GNSS_pos(2, 2) = 3.0 * 3.0;
+  R_GNSS_pos(0, 0) = opts.gnss_sigma_h * opts.gnss_sigma_h;
+  R_GNSS_pos(1, 1) = opts.gnss_sigma_h * opts.gnss_sigma_h;
+  R_GNSS_pos(2, 2) = opts.gnss_sigma_v * opts.gnss_sigma_v;
   auto gnss_noise = gtsam::noiseModel::Diagonal::Variances(R_GNSS_pos.diagonal());
 
   auto pars_azi_base = gtsam::noiseModel::Isotropic::Sigma(1, deg2rad(5.0));
