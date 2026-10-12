@@ -76,8 +76,11 @@ struct Options {
   Aiding aiding = Aiding::Gnss;
   Robust robust = Robust::None;
   double switch_time = 400.0;  // pars/uwb: bootstrap with GNSS until this [s]
-  // GNSS position noise sigma [m], horizontal (N, E) and vertical (D).
-  double gnss_sigma_h = 1.5, gnss_sigma_v = 3.0;
+  // GNSS position noise sigma [m], horizontal (N, E) and vertical (D). The RTK
+  // is carrier-fixed (receiver accuracy ~0.01 m), but a small sigma made the
+  // GNSS-outage prediction worse. 0.5/1.0 gives ~2.5x narrower 3-sigma bounds
+  // than 1.5/3.0, stays conservative, and changes the outage RMSE little.
+  double gnss_sigma_h = 0.5, gnss_sigma_v = 1.0;
 
   std::string base_path =
       "/Users/ghms/ws/ntnu/parnav/ieee_fusion_cs_df_data/aiding_proper";
@@ -167,7 +170,7 @@ static void print_usage(const char* prog) {
       << "                             its Wiener PSD matched to GM at 1 s\n"
       << "  --aiding {gnss|pars|uwb}    aiding source (default gnss)\n"
       << "  --gnss-sigma <h,v>          GNSS position sigma [m], N/E and D\n"
-      << "                              (default 1.5,3.0)\n"
+      << "                              (default 0.5,1.0)\n"
       << "  --switch-time <s>           pars/uwb: GNSS bootstrap until <s>\n"
       << "                              then switch to pars/uwb (default 400)\n"
       << "  --robust {none|gm|tukey}    robust kernel (default none)\n"
