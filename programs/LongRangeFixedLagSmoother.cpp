@@ -52,16 +52,7 @@
 
 using parnav::deg2rad;
 using parnav::rad2deg;
-
-/// Smallest signed angle in [-pi, pi), as Fossen MSS ssa.m:
-/// mod(angle + pi, 2*pi) - pi. MATLAB mod has the sign of the divisor, but
-/// std::fmod has the sign of the dividend, so a negative remainder needs
-/// + 2*pi. (parnav::ssa leaves this out and gives -2*pi yaw-error spikes.)
-inline double ssa(double angle) {
-  double r = std::fmod(angle + M_PI, 2.0 * M_PI);
-  if (r < 0.0) r += 2.0 * M_PI;
-  return r - M_PI;
-}
+using parnav::ssa;
 
 using gtsam::symbol_shorthand::B;
 using gtsam::symbol_shorthand::V;
