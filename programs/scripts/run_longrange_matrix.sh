@@ -4,11 +4,13 @@
 # the 3-sigma plots (run 01) for all 15 states.
 #
 # Data (parnav_ins_simulator/ins_mekf/run_longrange_simulation.m):
-#   longrange_<imu>_<run>_100Hz_noisy_biased_aided_at_1Hz_cpp.csv
+#   longrange_<imu>[_obs]_<run>_100Hz_noisy_biased_aided_at_1Hz_cpp.csv
 # 48 min flight, RTK at 1 Hz, GNSS outages of 60/120/300/600 s.
 #
 # Environment:
 #   IMU      fog (default, LCI-100 class) | rlg (HG9900 class)
+#   PROFILE  nominal (default) | observable (S-turns and speed changes
+#            before each outage; manoeuvre_mode in the generator)
 #   MC_RUNS  number of Monte Carlo runs (default 10)
 #   OUT      result dir (default programs/scripts/results/longrange_<imu>)
 #   FIG_DIR  figure dir (default $OUT/figures); set it to a folder in the
@@ -26,8 +28,11 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BIN="${BIN:-$REPO/_build/programs/LongRangeFixedLagSmoother}"
 IMU="${IMU:-fog}"
 case "$IMU" in fog|rlg) ;; *) echo "Unknown IMU: $IMU (expected fog|rlg)" >&2; exit 1 ;; esac
+PROFILE="${PROFILE:-nominal}"
+case "$PROFILE" in nominal) PSUF="" ;; observable) PSUF="_obs" ;;
+  *) echo "Unknown PROFILE: $PROFILE (expected nominal|observable)" >&2; exit 1 ;; esac
 MC_RUNS="${MC_RUNS:-10}"
-OUT="${OUT:-$REPO/programs/scripts/results/longrange_$IMU}"
+OUT="${OUT:-$REPO/programs/scripts/results/longrange_$IMU$PSUF}"
 FIG_DIR="${FIG_DIR:-$OUT/figures}"
 TABLE_DIR="${TABLE_DIR:-$OUT/tables}"
 YLIM="${YLIM:-half}"
@@ -50,7 +55,7 @@ MANIFEST="$OUT/manifest.tsv"; : > "$MANIFEST"
 PLOT_MANIFEST="$OUT/manifest_plot.tsv"; : > "$PLOT_MANIFEST"
 for r in $(seq 1 "$MC_RUNS"); do
   run=$(printf '%02d' "$r")
-  f="$DATA_DIR/longrange_${IMU}_${run}_100Hz_noisy_biased_aided_at_1Hz_cpp.csv"
+  f="$DATA_DIR/longrange_${IMU}${PSUF}_${run}_100Hz_noisy_biased_aided_at_1Hz_cpp.csv"
   [[ -f "$f" ]] || { echo "MISSING dataset: $f" >&2; continue; }
   for c in "${combos[@]}"; do
     IFS='|' read -r label preint bias extra <<< "$c"
@@ -59,13 +64,13 @@ for r in $(seq 1 "$MC_RUNS"); do
     log="$OUT/log_${IMU}_${bias}${s23}${sfx}.log"
     echo "run $run: $pose $bias $label" >&2
     # shellcheck disable=SC2086
-    "$BIN" --imu "$IMU" --run "$r" --preint "$preint" --bias "$bias" $extra \
+    "$BIN" --imu "$IMU" --profile "$PROFILE" --run "$r" --preint "$preint" --bias "$bias" $extra \
       --init-from-truth --output-dir "$OUT/" --output-suffix "$sfx" > "$log" 2>&1 \
       || echo "FAIL: run $run $pose $bias $label (see $log)" >&2
     csv="$OUT/longrange_${IMU}_${bias}${s23}${sfx}.csv"
     printf '%s\t%s\t%s\t%s\t%s\n' "$run" "$pose" "$bias" "$label" "$csv" >> "$MANIFEST"
     [[ "$r" = 1 ]] && printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
-      "LongRange" "$IMU" "$pose" "$bias" "$label" "$csv" >> "$PLOT_MANIFEST"
+      "LongRange$PSUF" "$IMU" "$pose" "$bias" "$label" "$csv" >> "$PLOT_MANIFEST"
   done
 done
 

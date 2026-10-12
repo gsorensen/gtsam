@@ -93,13 +93,15 @@ inline const char* grade_name(ImuGrade g) {
 }
 
 /// Build the long-range input CSV name. Mirrors run_longrange_simulation.m:
-/// longrange_<grade>_<run>_100Hz[_noisy][_biased]_aided_at_<hz>Hz_cpp.csv
-inline std::string build_input_file(ImuGrade grade, bool with_noise,
-                                    bool with_bias, int aiding_hz, int run) {
+/// longrange_<grade>[_obs]_<run>_100Hz[_noisy][_biased]_aided_at_<hz>Hz_cpp.csv
+/// (_obs = manoeuvre_mode 'observable').
+inline std::string build_input_file(ImuGrade grade, bool observable,
+                                    bool with_noise, bool with_bias,
+                                    int aiding_hz, int run) {
   char run_str[8];
   snprintf(run_str, sizeof(run_str), "%02d", run);
-  std::string f = default_data_dir + "longrange_" + grade_name(grade) + "_" +
-                  run_str + "_100Hz";
+  std::string f = default_data_dir + "longrange_" + grade_name(grade) +
+                  (observable ? "_obs" : "") + "_" + run_str + "_100Hz";
   if (with_noise) f += "_noisy";
   if (with_bias) f += "_biased";
   f += "_aided_at_" + std::to_string(aiding_hz) + "Hz_cpp.csv";
@@ -112,6 +114,7 @@ struct Options {
   bool use_se23 = true;
   Aiding aiding_scheme = Aiding::GNSS;
   ImuGrade imu_grade = ImuGrade::FOG;
+  bool observable = false;  // --profile observable: the *_obs data set
   bool with_noise = true;  // select the _noisy input variant
   bool with_bias = true;   // select the _biased input variant
   int aiding_hz = 1;       // aiding rate [Hz] baked into the input filename
@@ -879,6 +882,9 @@ void print_usage(const char* prog) {
          "Vector3)\n"
       << "  --imu {fog|rlg}          IMU grade (default: fog)\n"
       << "                           fog = LCI-100 class, rlg = HG9900 class\n"
+      << "  --profile {nominal|observable}  flight profile data set (default:\n"
+      << "                           nominal); observable = S-turns and speed\n"
+      << "                           changes before each outage (*_obs files)\n"
       << "  --aiding {gnss|none}     aiding scheme (default: gnss)\n"
       << "                           none = IMU-only; auto-enables init\n"
       << "                                  from ground truth\n"
@@ -985,6 +991,18 @@ bool parse_args(int argc, char** argv, Options& opts) {
                   << " (expected gtsam|full)\n";
         return false;
       }
+    } else if (a == "--profile") {
+      if (!need_value(i, a)) return false;
+      std::string v = argv[++i];
+      if (v == "nominal")
+        opts.observable = false;
+      else if (v == "observable")
+        opts.observable = true;
+      else {
+        std::cerr << "Unknown --profile value: " << v
+                  << " (expected nominal|observable)\n";
+        return false;
+      }
     } else if (a == "--imu") {
       if (!need_value(i, a)) return false;
       std::string v = argv[++i];
@@ -1055,8 +1073,9 @@ int main(int argc, char* argv[]) {
   // Resolve the input file from the noise/bias flags unless --input overrode
   // it.
   if (opts.input_file.empty()) {
-    opts.input_file = build_input_file(opts.imu_grade, opts.with_noise,
-                                       opts.with_bias, opts.aiding_hz, opts.run);
+    opts.input_file =
+        build_input_file(opts.imu_grade, opts.observable, opts.with_noise,
+                         opts.with_bias, opts.aiding_hz, opts.run);
   }
 
   // No-aiding runs default to initialising at ground truth so the plot shows
