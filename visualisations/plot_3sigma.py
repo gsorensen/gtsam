@@ -67,13 +67,33 @@ RMSE_STRUCTURE = [
 ]
 
 
-def _rmse_rows(detail):
+def _has_gt(datasets, cols):
+    """True if any dataset has a non-zero error in these columns. Without a
+    ground truth (e.g. BLEDAR velocity, attitude and bias) the error columns
+    are all zero."""
+    for ds in datasets:
+        df = ds[1]
+        for c in cols:
+            if c in df and np.any(np.abs(df[c].values) > 0):
+                return True
+    return False
+
+
+def _gt_structure(datasets):
+    """RMSE_STRUCTURE without the substates that have no ground truth."""
+    if datasets is None:
+        return RMSE_STRUCTURE
+    return [g for g in RMSE_STRUCTURE
+            if _has_gt(datasets, [c for _, c in g[3]])]
+
+
+def _rmse_rows(detail, datasets=None):
     """Build the substate row list for a given detail level. Each row is
     (label, component_label, [error_cols], to_deg). There is no separate unit
     column: in 'all' mode the unit sits in `label` on the row below the group
     name; in 'group'/'axis' it is appended inline to the group name."""
     rows = []
-    for grp, unit, to_deg, comps in RMSE_STRUCTURE:
+    for grp, unit, to_deg, comps in _gt_structure(datasets):
         norm_cols = [c for _, c in comps]
         if detail == "group":
             rows.append((f"{grp} [{unit}]", "", norm_cols, to_deg))
@@ -149,7 +169,7 @@ def print_rmse_table(datasets, detail):
     (each variant vs the SE3+CB baseline; green = better, red = worse), and
     a final column naming the lowest-RMSE combination for that substate.
     """
-    substates = _rmse_rows(detail)
+    substates = _rmse_rows(detail, datasets)
 
     use_color = sys.stdout.isatty()
     GREEN, RED, RESET = "\033[32m", "\033[31m", "\033[0m"
@@ -241,7 +261,7 @@ def _norm_rmse(datasets):
     """Group-norm RMSE per combo: list of (group, unit, {combo: rmse})."""
     by_label = {ds[0]: ds[1] for ds in datasets}
     out = []
-    for grp, unit, to_deg, comps in RMSE_STRUCTURE:
+    for grp, unit, to_deg, comps in _gt_structure(datasets):
         cols = [c for _, c in comps]
         vals = {lbl: _substate_rmse(by_label[lbl], cols, to_deg)
                 for lbl in RMSE_COLS if lbl in by_label}
@@ -365,7 +385,7 @@ def latex_full_table(datasets, detail, n_runs=1):
     """LaTeX for Table 1 (the full console table, matching --rmse detail).
     A centered RMSE / % Improvement banner sits above the columns, with a
     vertical rule separating the two blocks; % cells are colorized."""
-    substates = _rmse_rows(detail)
+    substates = _rmse_rows(detail, datasets)
     by_label = {ds[0]: ds[1] for ds in datasets}
     has_comp = any(s[1] for s in substates)
     n_left = 1 + (1 if has_comp else 0)
