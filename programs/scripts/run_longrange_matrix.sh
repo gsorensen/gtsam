@@ -11,7 +11,10 @@
 #   IMU      fog (default, LCI-100 class) | rlg (HG9900 class)
 #   MC_RUNS  number of Monte Carlo runs (default 10)
 #   OUT      result dir (default programs/scripts/results/longrange_<imu>)
-#   FIG_DIR  figure dir (default $OUT/figures)
+#   FIG_DIR  figure dir (default $OUT/figures); set it to a folder in the
+#            Overleaf project to update the paper figures
+#   TEX_RELPATH  \includegraphics path prefix in figures_appendix.tex
+#            (default: the last folder name of FIG_DIR)
 #   YLIM     plot y-limit mode: half (default) | err | end | max
 #   PLOTS    1 (default) | 0 to skip the plots
 #   PREC     significant decimals in the table (default 3)
@@ -25,6 +28,7 @@ MC_RUNS="${MC_RUNS:-10}"
 OUT="${OUT:-$REPO/programs/scripts/results/longrange_$IMU}"
 FIG_DIR="${FIG_DIR:-$OUT/figures}"
 YLIM="${YLIM:-half}"
+TEX_RELPATH="${TEX_RELPATH:-$(basename "$FIG_DIR")}"
 DATA_DIR="${DATA_DIR:-/Users/ghms/ws/ntnu/parnav_ins_simulator/data}"
 mkdir -p "$OUT"
 source "$REPO/.venv/bin/activate" 2>/dev/null || true
@@ -67,6 +71,6 @@ python "$REPO/programs/scripts/longrange_table.py" "$MANIFEST" | tee "$OUT/rmse_
 if [[ "${PLOTS:-1}" = 1 ]]; then
   mkdir -p "$FIG_DIR"
   python "$REPO/programs/scripts/plot_rmse_matrix_sigma.py" \
-    "$PLOT_MANIFEST" "$FIG_DIR" --ylim "$YLIM" >&2
+    "$PLOT_MANIFEST" "$FIG_DIR" --ylim "$YLIM" --tex-relpath "$TEX_RELPATH" >&2
 fi
 echo >&2 "Table in $OUT/rmse_longrange.tsv ; figures (run 01) in $FIG_DIR."
