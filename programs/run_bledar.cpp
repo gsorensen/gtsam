@@ -118,7 +118,9 @@ struct Options {
   // start. A GM bias then reverts to the in-flight value. The horizontal
   // offset is only observable after manoeuvres, thus the default window starts
   // 300 s after motor start (BLEDAR: the first manoeuvres start at ~475 s).
-  bool inflight_calib = false;
+  // Default on. A1 needs the static calibration, thus it also switches
+  // --static-calib on.
+  bool inflight_calib = true;
   double inflight_w0 = 300.0, inflight_w1 = 1100.0;  // [s] after motor start
   double bias_prior_gyro_degh = -1.0;
   double bias_prior_acc_xy_mg = -1.0;
@@ -184,7 +186,7 @@ static void print_usage(const char* prog) {
       << "  --calib-window <t0,t1>      static window [s] (default: auto,\n"
       << "                              motors-off period before take-off)\n"
       << "  --inflight-calib {on|off}   in-flight bias calibration, two passes\n"
-      << "                              (default off)\n"
+      << "                              (default on; also sets --static-calib on)\n"
       << "  --inflight-window <a,b>     averaging window [s] after motor start\n"
       << "                              (default 300,1100)\n"
       << "  --earth-rate {on|off}       subtract the earth rate from the gyro\n"
@@ -1281,6 +1283,11 @@ static bool inflight_calibrate(Data& d, const Options& opts) {
 int main(int argc, char** argv) {
   Options opts;
   if (!parse_args(argc, argv, opts)) return 1;
+  if (opts.inflight_calib && !opts.static_calib) {
+    printf("In-flight calibration needs the static calibration: "
+           "--static-calib set to on\n");
+    opts.static_calib = true;
+  }
 
   if (opts.use_music) opts.base_path += "_root";
 
@@ -1306,10 +1313,6 @@ int main(int argc, char** argv) {
                         opts.baseline_body_yaw_deg * M_PI / 180.0))
     return 1;
   if (opts.inflight_calib) {
-    if (!opts.static_calib) {
-      std::cerr << "--inflight-calib needs --static-calib on\n";
-      return 1;
-    }
     try {
       if (!inflight_calibrate(*data, opts)) return 1;
     } catch (const std::exception& e) {
