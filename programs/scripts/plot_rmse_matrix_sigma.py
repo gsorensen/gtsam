@@ -83,6 +83,24 @@ def apply_ylim(ax, b, margin):
         ax.set_ylim(-b * margin, b * margin)
 
 
+def shade_outages(ax, df, label=None):
+    """Dark grey background where GNSS is not used (gnss == 0).
+
+    Only for result CSVs with a 'gnss' column (LongRangeFixedLagSmoother);
+    other runs are not changed.
+    """
+    if "gnss" not in df.columns:
+        return
+    t = df["t"].to_numpy()
+    out = df["gnss"].to_numpy() == 0
+    edges = np.flatnonzero(np.diff(np.r_[0, out.astype(int), 0]))
+    for i0, i1 in zip(edges[::2], edges[1::2]):
+        # Span from the last aided keyframe to the first aided one after.
+        ax.axvspan(t[max(i0 - 1, 0)], t[min(i1, len(t) - 1)], color="0.25",
+                   alpha=0.5, lw=0, zorder=0, label=label)
+        label = None
+
+
 def savefig_all(fig, outdir, name):
     for ext in FORMATS:
         fig.savefig(os.path.join(outdir, f"{name}.{ext}"),
@@ -102,6 +120,7 @@ def plot_case(mode, asmp, pose, bias, method, csv, outdir, ylim_mode, margin):
     for si, (state, (ec, sc, axl)) in enumerate(STATES.items()):
         for ai in range(3):
             ax = axes[si, ai]
+            shade_outages(ax, df, "GNSS outage" if si == ai == 0 else None)
             ax.plot(t, df[ec[ai]], color="tab:blue", lw=0.8, label="error")
             s3 = df[sc[ai]].to_numpy()
             ax.plot(t, s3, color="tab:red", lw=0.6, ls="--", label="+/-3sigma")
@@ -116,7 +135,7 @@ def plot_case(mode, asmp, pose, bias, method, csv, outdir, ylim_mode, margin):
                  " — error +/- 3sigma", y=0.995)
     fig.tight_layout(rect=(0, 0, 1, 0.94))
     h, l = axes[0, 0].get_legend_handles_labels()
-    fig.legend(h, l, loc="upper center", ncol=2, fontsize=15,
+    fig.legend(h, l, loc="upper center", ncol=len(l), fontsize=15,
                bbox_to_anchor=(0.5, 0.965))
     savefig_all(fig, outdir, name)
     plt.close(fig)
@@ -143,6 +162,9 @@ def plot_group(mode, asmp, runs, outdir, ylim_mode, margin):
         for si, (state, (ec, sc, axl)) in enumerate(STATES.items()):
             for ai in range(3):
                 ax = axes[si, ai]
+                if ri == 0:
+                    shade_outages(ax, df,
+                                  "GNSS outage" if si == ai == 0 else None)
                 ax.plot(t, df[ec[ai]], color=col, lw=0.7,
                         label=label if (si == 0 and ai == 0) else None)
                 s3 = df[sc[ai]].to_numpy()
