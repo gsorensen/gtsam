@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Run the long-range RTK/outage study: {SE3,SE23} x {CB,GM} over the Monte
+# Carlo runs of run_longrange_simulation.m, print the RMSE tables and save
+# the 3-sigma plots (run 01) for all 15 states.
+#
+# Data (parnav_ins_simulator/ins_mekf/run_longrange_simulation.m):
+#   longrange_<imu>_<run>_100Hz_noisy_biased_aided_at_1Hz_cpp.csv
+# 48 min flight, RTK at 1 Hz, GNSS outages of 60/120/300/600 s.
+#
+# Environment:
+#   IMU      fog (default, LCI-100 class) | rlg (HG9900 class)
+#   MC_RUNS  number of Monte Carlo runs (default 10)
+#   OUT      result dir (default programs/scripts/results/longrange_<imu>)
+#   FIG_DIR  figure dir (default $OUT/figures)
+#   YLIM     plot y-limit mode: half (default) | err | end | max
+#   PLOTS    1 (default) | 0 to skip the plots
+#   PREC     significant decimals in the table (default 3)
+set -euo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+BIN="${BIN:-$REPO/_build/programs/LongRangeFixedLagSmoother}"
+IMU="${IMU:-fog}"
+case "$IMU" in fog|rlg) ;; *) echo "Unknown IMU: $IMU (expected fog|rlg)" >&2; exit 1 ;; esac
+MC_RUNS="${MC_RUNS:-10}"
+OUT="${OUT:-$REPO/programs/scripts/results/longrange_$IMU}"
+FIG_DIR="${FIG_DIR:-$OUT/figures}"
+YLIM="${YLIM:-half}"
+DATA_DIR="${DATA_DIR:-/Users/ghms/ws/ntnu/parnav_ins_simulator/data}"
+mkdir -p "$OUT"
+source "$REPO/.venv/bin/activate" 2>/dev/null || true
+
+[[ -x "$BIN" ]] || { echo "Build first: cmake --build _build --target LongRangeFixedLagSmoother" >&2; exit 1; }
+
+# method-label | preint | bias | extra-flags
+combos=(
+  "GTSAM-full|legacy|cb|--legacy-increment full"
+  "GTSAM-full|legacy|gm|--legacy-increment full"
+  "Our-full|se23|cb|--covmethod ours --increment full"
+  "Our-full|se23|gm|--covmethod ours --increment full"
+)
+
+MANIFEST="$OUT/manifest.tsv"; : > "$MANIFEST"
+PLOT_MANIFEST="$OUT/manifest_plot.tsv"; : > "$PLOT_MANIFEST"
+for r in $(seq 1 "$MC_RUNS"); do
+  run=$(printf '%02d' "$r")
+  f="$DATA_DIR/longrange_${IMU}_${run}_100Hz_noisy_biased_aided_at_1Hz_cpp.csv"
+  [[ -f "$f" ]] || { echo "MISSING dataset: $f" >&2; continue; }
+  for c in "${combos[@]}"; do
+    IFS='|' read -r label preint bias extra <<< "$c"
+    sfx="_${label}_run${run}"
+    s23=""; pose="SE3"; [[ "$preint" = se23 ]] && { s23="_se23"; pose="SE23"; }
+    log="$OUT/log_${IMU}_${bias}${s23}${sfx}.log"
+    echo "run $run: $pose $bias $label" >&2
+    # shellcheck disable=SC2086
+    "$BIN" --imu "$IMU" --run "$r" --preint "$preint" --bias "$bias" $extra \
+      --init-from-truth --output-dir "$OUT/" --output-suffix "$sfx" > "$log" 2>&1 \
+      || echo "FAIL: run $run $pose $bias $label (see $log)" >&2
+    csv="$OUT/longrange_${IMU}_${bias}${s23}${sfx}.csv"
+    printf '%s\t%s\t%s\t%s\t%s\n' "$run" "$pose" "$bias" "$label" "$csv" >> "$MANIFEST"
+    [[ "$r" = 1 ]] && printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
+      "LongRange" "$IMU" "$pose" "$bias" "$label" "$csv" >> "$PLOT_MANIFEST"
+  done
+done
+
+python "$REPO/programs/scripts/longrange_table.py" "$MANIFEST" | tee "$OUT/rmse_longrange.tsv"
+
+if [[ "${PLOTS:-1}" = 1 ]]; then
+  mkdir -p "$FIG_DIR"
+  python "$REPO/programs/scripts/plot_rmse_matrix_sigma.py" \
+    "$PLOT_MANIFEST" "$FIG_DIR" --ylim "$YLIM" >&2
+fi
+echo >&2 "Table in $OUT/rmse_longrange.tsv ; figures (run 01) in $FIG_DIR."
