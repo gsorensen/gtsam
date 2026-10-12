@@ -112,6 +112,14 @@ struct Options {
   // Bias prior sigmas. Negative: built-in default (calibration on: gyro 4 deg/h,
   // accel x/y 50 mg, accel z 0.01 m/s^2; off: 0.5 deg/s, accel x/y 50 mg,
   // accel z 0.1 m/s^2).
+  // In-flight calibration (option A1, two passes). Pass 1 (CB) estimates the
+  // in-flight bias offset as the mean bias estimate over [t_motor + w0,
+  // t_motor + w1]. The offset is subtracted from all IMU samples after motor
+  // start. A GM bias then reverts to the in-flight value. The horizontal
+  // offset is only observable after manoeuvres, thus the default window starts
+  // 300 s after motor start (BLEDAR: the first manoeuvres start at ~475 s).
+  bool inflight_calib = false;
+  double inflight_w0 = 300.0, inflight_w1 = 1100.0;  // [s] after motor start
   double bias_prior_gyro_degh = -1.0;
   double bias_prior_acc_xy_mg = -1.0;
   double bias_prior_acc_z_mg = -1.0;
@@ -175,6 +183,10 @@ static void print_usage(const char* prog) {
       << "  --static-calib {on|off}     subtract static turn-on bias (default on)\n"
       << "  --calib-window <t0,t1>      static window [s] (default: auto,\n"
       << "                              motors-off period before take-off)\n"
+      << "  --inflight-calib {on|off}   in-flight bias calibration, two passes\n"
+      << "                              (default off)\n"
+      << "  --inflight-window <a,b>     averaging window [s] after motor start\n"
+      << "                              (default 300,1100)\n"
       << "  --earth-rate {on|off}       subtract the earth rate from the gyro\n"
       << "                              (default off)\n"
       << "  --init-attitude {identity|static}  initial attitude value\n"
@@ -336,6 +348,18 @@ static bool parse_args(int argc, char** argv, Options& o) {
       if (v == "on") o.static_calib = true;
       else if (v == "off") o.static_calib = false;
       else { std::cerr << "Unknown --static-calib " << v << "\n"; return false; }
+    } else if (a == "--inflight-calib") {
+      if (!need(i, "--inflight-calib")) return false;
+      std::string v = argv[++i];
+      if (v == "on") o.inflight_calib = true;
+      else if (v == "off") o.inflight_calib = false;
+      else { std::cerr << "Unknown --inflight-calib " << v << "\n"; return false; }
+    } else if (a == "--inflight-window") {
+      if (!need(i, "--inflight-window")) return false;
+      if (std::sscanf(argv[++i], "%lf,%lf", &o.inflight_w0, &o.inflight_w1) != 2) {
+        std::cerr << "--inflight-window expects a,b\n";
+        return false;
+      }
     } else if (a == "--earth-rate") {
       if (!need(i, "--earth-rate")) return false;
       std::string v = argv[++i];
@@ -454,6 +478,7 @@ struct Data {
   std::vector<Eigen::Vector3d> baseline;
   // Static attitude from static_calibrate() (levelling + baseline yaw).
   bool have_R_static = false;
+  double t_motor = 0.0;  // motor start [s], from static_calibrate()
   gtsam::Rot3 R_static;
   std::vector<int> df_idx;
   std::vector<double> df_azi, df_ele;
@@ -507,6 +532,7 @@ static bool static_calibrate(Data& d, double g, double t0, double t1,
     t0 = d.t.front();
     t1 = (k < sd.size() ? d.t[start[k]] : d.t.back()) - 5.0;
   }
+  d.t_motor = t1 + 5.0;  // auto: detected motor start; else end of window + 5 s
   Eigen::Vector3d fs = Eigen::Vector3d::Zero(), ws = Eigen::Vector3d::Zero();
   Eigen::Vector3d bs = Eigen::Vector3d::Zero();
   size_t n = 0, nb = 0;
@@ -670,8 +696,12 @@ static Eigen::Vector3d interp_rtk(const std::vector<double>& rt,
 // Estimation (templated on bias + preintegrator family)
 // ============================================================================
 
+// bias_log: if not null, log (t, bias) after each update and write no output
+// (pass 1 of the in-flight calibration).
 template <class BIAS, bool UseSE23>
-void run_estimation(const Data& d, const Options& opts) {
+void run_estimation(
+    const Data& d, const Options& opts,
+    std::vector<std::pair<double, gtsam::Vector6>>* bias_log = nullptr) {
   using PIMLegacy = gtsam::PreintegratedCombinedMeasurementsGMT<
       gtsam::ManifoldPreintegrationT<BIAS>, BIAS>;
   using FactorLegacy = gtsam::CombinedImuFactorGMT<PIMLegacy, BIAS>;
@@ -1059,6 +1089,7 @@ void run_estimation(const Data& d, const Options& opts) {
       }
       prev_bias = result.at<BIAS>(B(correction_count));
       preintegrated->resetIntegrationAndSetBias(prev_bias);
+      if (bias_log) bias_log->emplace_back(t_now, prev_bias.vector());
       est_R.push_back(R_est);
       est_p.push_back(p_est);
       est_v.push_back(v_est);
@@ -1140,6 +1171,7 @@ void run_estimation(const Data& d, const Options& opts) {
          est_p.back().y(), est_p.back().z());
   printf("Elapsed: %.3f s | horizon: %.1f s | corrections: %d\n",
          elapsed.count(), accumulated_time, correction_count);
+  if (bias_log) return;  // pass 1 of the in-flight calibration: no output
 
   // --- Write result CSV in the plot_3sigma.py column layout ---
   const std::string bias_tag =
@@ -1199,6 +1231,53 @@ void run_estimation(const Data& d, const Options& opts) {
 // Main
 // ============================================================================
 
+// In-flight calibration (option A1, two passes). Pass 1 runs the CB model with
+// the same preintegration and logs the bias estimate after each update. The
+// mean over [t_motor + w0, t_motor + w1] is the in-flight offset. The function
+// subtracts it from all IMU samples after motor start, on top of the static
+// calibration. A GM bias then reverts to the in-flight value, not to the
+// motors-off value. This is an offline step: it uses aided data of the same
+// flight.
+static bool inflight_calibrate(Data& d, const Options& opts) {
+  using CB = gtsam::imuBias::ConstantBias;
+  std::vector<std::pair<double, gtsam::Vector6>> log;
+  printf("In-flight calibration: pass 1 (CB)\n");
+  if (opts.use_se23) run_estimation<CB, true>(d, opts, &log);
+  else run_estimation<CB, false>(d, opts, &log);
+  const double a = d.t_motor + opts.inflight_w0, b = d.t_motor + opts.inflight_w1;
+  gtsam::Vector6 sum = gtsam::Vector6::Zero();
+  size_t n = 0;
+  for (const auto& [tt, bv] : log)
+    if (tt >= a && tt <= b) {
+      sum += bv;
+      ++n;
+    }
+  if (n == 0) {
+    std::cerr << "inflight_calibrate: no bias estimate in [" << a << ", " << b
+              << "] s\n";
+    return false;
+  }
+  const gtsam::Vector6 db = sum / static_cast<double>(n);
+  for (size_t i = 0; i < d.t.size(); ++i)
+    if (d.t[i] >= d.t_motor) {
+      d.f_m[i] -= db.head<3>();
+      d.w_m[i] -= db.tail<3>();
+    }
+  const double r2dh = 180.0 / M_PI * 3600.0, mg = 9.80665e-3;
+  printf("In-flight calibration: window %.1f..%.1f s (%zu updates), applied "
+         "from motor start %.1f s\n", a, b, n, d.t_motor);
+  printf("  accel offset [mg]    = [%.3f %.3f %.3f]\n", db(0) / mg, db(1) / mg,
+         db(2) / mg);
+  printf("  gyro  offset [deg/h] = [%.2f %.2f %.2f]\n", db(3) * r2dh,
+         db(4) * r2dh, db(5) * r2dh);
+  printf("  pass 1 accel bias [mg] at:");
+  for (size_t k = 0; k < log.size(); k += 200)
+    printf(" %.0fs(%.1f,%.1f,%.1f)", log[k].first, log[k].second(0) / mg,
+           log[k].second(1) / mg, log[k].second(2) / mg);
+  printf("\n");
+  return true;
+}
+
 int main(int argc, char** argv) {
   Options opts;
   if (!parse_args(argc, argv, opts)) return 1;
@@ -1226,6 +1305,18 @@ int main(int argc, char** argv) {
                         earth_rate_ned(opts.latitude_deg), opts.earth_rate,
                         opts.baseline_body_yaw_deg * M_PI / 180.0))
     return 1;
+  if (opts.inflight_calib) {
+    if (!opts.static_calib) {
+      std::cerr << "--inflight-calib needs --static-calib on\n";
+      return 1;
+    }
+    try {
+      if (!inflight_calibrate(*data, opts)) return 1;
+    } catch (const std::exception& e) {
+      std::cerr << "Exception in pass 1: " << e.what() << "\n";
+      return 2;
+    }
+  }
 
   try {
     using CB = gtsam::imuBias::ConstantBias;
