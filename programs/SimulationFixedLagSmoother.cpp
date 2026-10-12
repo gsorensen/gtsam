@@ -86,9 +86,10 @@ const std::string default_output_dir =
 /// Build the orbital figure-eight input CSV name for the given noise/bias
 /// combination and Monte Carlo run index. Mirrors run_orbital_simulation.m's
 /// filename convention:
-/// simulation_data_<run>_100Hz[_noisy][_biased]_aided_at_<aiding_hz>Hz_cpp.csv
+/// simulation_data_<run>_100Hz[_noisy][_biased[_inrun]]<gen>_aided_at_<hz>Hz_cpp.csv
 /// (run is the simulator's iteration/%02d index; aiding_hz its aiding_Hz).
 inline std::string build_input_file(bool with_noise, bool with_bias,
+                                    bool bias_inrun,
                                     const std::string& gen_suffix, int aiding_hz,
                                     int run) {
   char run_str[8];
@@ -96,6 +97,7 @@ inline std::string build_input_file(bool with_noise, bool with_bias,
   std::string f = default_data_dir + "simulation_data_" + run_str + "_100Hz";
   if (with_noise) f += "_noisy";
   if (with_bias) f += "_biased";
+  if (with_bias && bias_inrun) f += "_inrun";  // see --bias-set
   f += gen_suffix;  // "_exact" | "_highfid" | "" (see --imu-gen)
   f += "_aided_at_" + std::to_string(aiding_hz) + "Hz_cpp.csv";
   return f;
@@ -132,6 +134,11 @@ struct Options {
   //   "_highfid" -> midpoint-projection generation (O(Ts^2) consistent).
   //   ""         -> start-of-step / global-acc generation.
   std::string imu_gen_suffix = "_exact";
+  // Input dataset bias set (run_orbital_simulation bias_mode), only with
+  // --with-bias:
+  //   inrun -> in-run GM bias only, b(0) = 0 (files *_biased_inrun_*). Default.
+  //   full  -> turn-on + in-run bias (files *_biased_*).
+  bool bias_inrun = true;
 };
 
 // ============================================================================
@@ -926,6 +933,8 @@ void print_usage(const char* prog) {
       << "  --legacy-increment {gtsam|full}  SE3/NavState increment: gtsam =\n"
       << "                             native NavState::update, full = piecewise\n"
       << "                             constant-body-IMU (default: full)\n"
+      << "  --bias-set {inrun|full}  biased dataset: inrun = in-run bias only\n"
+      << "                             (default), full = turn-on + in-run\n"
       << "  --imu-gen {exact|highfid|simple}  input dataset IMU generation;\n"
       << "                             exact = *_exact (inverse of GTSAM's\n"
       << "                             ConstantBodyImu, DR reconstructs to\n"
@@ -1028,6 +1037,18 @@ bool parse_args(int argc, char** argv, Options& opts) {
                   << " (expected gtsam|full)\n";
         return false;
       }
+    } else if (a == "--bias-set") {
+      if (!need_value(i, a)) return false;
+      std::string v = argv[++i];
+      if (v == "inrun")
+        opts.bias_inrun = true;
+      else if (v == "full")
+        opts.bias_inrun = false;
+      else {
+        std::cerr << "Unknown --bias-set value: " << v
+                  << " (expected inrun|full)\n";
+        return false;
+      }
     } else if (a == "--imu-gen") {
       if (!need_value(i, a)) return false;
       std::string v = argv[++i];
@@ -1104,8 +1125,8 @@ int main(int argc, char* argv[]) {
   // it.
   if (opts.input_file.empty()) {
     opts.input_file =
-        build_input_file(opts.with_noise, opts.with_bias, opts.imu_gen_suffix,
-                         opts.aiding_hz, opts.run);
+        build_input_file(opts.with_noise, opts.with_bias, opts.bias_inrun,
+                         opts.imu_gen_suffix, opts.aiding_hz, opts.run);
   }
 
   // No-aiding runs default to initialising at ground truth so the plot shows

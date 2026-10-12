@@ -33,6 +33,12 @@ YLIM="${YLIM:-half}"       # y-limit bound: half (peak est. error after midpoint
                            # end (steady-state uncertainty) | max (peak uncert.)
 TEX_RELPATH="${TEX_RELPATH:-figures_debug}"  # \includegraphics path prefix
 AIDING_HZ="${AIDING_HZ:-1}"
+# Biased dataset for the InRun mode: inrun (in-run GM bias only, b(0) = 0;
+# default) or full (turn-on + in-run). Set in run_orbital_simulation.m with
+# bias_mode; the inrun files have the extra suffix _inrun.
+BIAS_SET="${BIAS_SET:-inrun}"
+case "$BIAS_SET" in inrun) BSUF="_inrun" ;; full) BSUF="" ;;
+  *) echo "Unknown BIAS_SET: $BIAS_SET (expected inrun|full)" >&2; exit 1 ;; esac
 DATA_DIR="${DATA_DIR:-/Users/ghms/ws/ntnu/parnav_ins_simulator/data}"
 mkdir -p "$OUT"
 source "$REPO/.venv/bin/activate" 2>/dev/null || true
@@ -45,7 +51,7 @@ source "$REPO/.venv/bin/activate" 2>/dev/null || true
 missing=0
 for f in \
   "simulation_data_01_100Hz_exact_aided_at_${AIDING_HZ}Hz_cpp.csv" \
-  "simulation_data_01_100Hz_noisy_biased_exact_aided_at_${AIDING_HZ}Hz_cpp.csv"; do
+  "simulation_data_01_100Hz_noisy_biased${BSUF}_exact_aided_at_${AIDING_HZ}Hz_cpp.csv"; do
   [ -f "$DATA_DIR/$f" ] || { echo "MISSING dataset: $DATA_DIR/$f" >&2; missing=1; }
 done
 [ "$missing" -eq 0 ] || echo "-> generate the missing files in run_orbital_simulation.m (see header)." >&2
@@ -94,6 +100,7 @@ for m in "${modes[@]}"; do
       IFS='|' read -r label preint bias extra <<< "$c"
       sfx="_${mtag}_${atag}_${label}"
       if "$BIN" --preint "$preint" --bias "$bias" $mflags $aflag $extra \
+           --bias-set "$BIAS_SET" \
            --aiding-hz "$AIDING_HZ" --output-dir "$OUT/" \
            --output-suffix "$sfx" > "$OUT/log${sfx}_${bias}_${preint}.log" 2>&1
       then :; else echo "FAIL: $mtag/$atag/$label/$preint/$bias" >&2; fi
