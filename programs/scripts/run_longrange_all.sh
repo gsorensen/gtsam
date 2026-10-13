@@ -51,8 +51,10 @@ save_figures=$save_fig; run_longrange_simulation") 2>&1 | { grep -v "^Saved .*_n
 
   echo "=== $tag: copy results to $T9_DIR/results/$tag" >&2
   rm -rf "$T9_DIR/results/$tag"
-  cp -R "$out" "$T9_DIR/results/$tag"
-  n_src=$(find "$out" -type f | wc -l); n_dst=$(find "$T9_DIR/results/$tag" -type f | wc -l)
+  # -X: no extended attributes, so macOS writes no ._ files on exFAT.
+  cp -RX "$out" "$T9_DIR/results/$tag"
+  n_src=$(find "$out" -type f ! -name '._*' | wc -l)
+  n_dst=$(find "$T9_DIR/results/$tag" -type f ! -name '._*' | wc -l)
   [[ "$n_src" -eq "$n_dst" ]] || { echo "$tag: copy incomplete ($n_dst of $n_src files)" >&2; exit 1; }
 
   if [[ "${KEEP_INPUTS:-0}" != 1 ]]; then
@@ -60,4 +62,5 @@ save_figures=$save_fig; run_longrange_simulation") 2>&1 | { grep -v "^Saved .*_n
     find "$DATA_DIR" -maxdepth 1 -name "longrange_${tag}_*_cpp.csv" -delete
   fi
 done
+find "$T9_DIR" -name '._*' -delete   # macOS metadata files on exFAT
 echo "Done. Results in $T9_DIR/results, flight figures in $T9_DIR/figures_flight." >&2
