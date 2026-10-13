@@ -82,7 +82,8 @@ enum class ImuGrade { FOG, RLG };
 constexpr double sigma_rtk_h = 0.02;
 constexpr double sigma_rtk_v = 0.04;
 
-/// Default input/output paths (overridable via --input / --output-dir)
+/// Default input/output paths (overridable via --data-dir / --input /
+/// --output-dir)
 const std::string default_data_dir =
     "/Users/ghms/ws/ntnu/parnav_ins_simulator/data/";
 const std::string default_output_dir =
@@ -92,16 +93,22 @@ inline const char* grade_name(ImuGrade g) {
   return g == ImuGrade::FOG ? "fog" : "rlg";
 }
 
+/// Case tag <grade>_<nom|obs>, used in the input and output file names.
+inline std::string case_tag(ImuGrade grade, bool observable) {
+  return std::string(grade_name(grade)) + (observable ? "_obs" : "_nom");
+}
+
 /// Build the long-range input CSV name. Mirrors run_longrange_simulation.m:
-/// longrange_<grade>[_obs]_<run>_100Hz[_noisy][_biased]_aided_at_<hz>Hz_cpp.csv
-/// (_obs = manoeuvre_mode 'observable').
-inline std::string build_input_file(ImuGrade grade, bool observable,
+/// longrange_<grade>_<nom|obs>_<run>_100Hz[_noisy][_biased]_aided_at_<hz>Hz_cpp.csv
+/// (obs = manoeuvre_mode 'observable').
+inline std::string build_input_file(const std::string& data_dir,
+                                    ImuGrade grade, bool observable,
                                     bool with_noise, bool with_bias,
                                     int aiding_hz, int run) {
   char run_str[8];
   snprintf(run_str, sizeof(run_str), "%02d", run);
-  std::string f = default_data_dir + "longrange_" + grade_name(grade) +
-                  (observable ? "_obs" : "") + "_" + run_str + "_100Hz";
+  std::string f = data_dir + "longrange_" + case_tag(grade, observable) +
+                  "_" + run_str + "_100Hz";
   if (with_noise) f += "_noisy";
   if (with_bias) f += "_biased";
   f += "_aided_at_" + std::to_string(aiding_hz) + "Hz_cpp.csv";
@@ -115,6 +122,7 @@ struct Options {
   Aiding aiding_scheme = Aiding::GNSS;
   ImuGrade imu_grade = ImuGrade::FOG;
   bool observable = false;  // --profile observable: the *_obs data set
+  std::string data_dir = default_data_dir;
   bool with_noise = true;  // select the _noisy input variant
   bool with_bias = true;   // select the _biased input variant
   int aiding_hz = 1;       // aiding rate [Hz] baked into the input filename
@@ -800,9 +808,9 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
   std::string bias_tag =
       std::is_same_v<BIAS, gtsam::imuBias::GaussMarkovBias> ? "gm" : "cb";
   std::string se23_tag = UseSE23 ? "_se23" : "";
-  std::string output_file = opts.output_dir + "longrange_" +
-                            grade_name(opts.imu_grade) + "_" + bias_tag +
-                            se23_tag + opts.output_suffix + ".csv";
+  std::string output_file =
+      opts.output_dir + "longrange_" + case_tag(opts.imu_grade, opts.observable) +
+      "_" + bias_tag + se23_tag + opts.output_suffix + ".csv";
   std::ofstream out(output_file);
   if (!out) {
     std::cerr << "Error: Could not open output file " << output_file << "\n";
@@ -884,7 +892,8 @@ void print_usage(const char* prog) {
       << "                           fog = LCI-100 class, rlg = HG9900 class\n"
       << "  --profile {nominal|observable}  flight profile data set (default:\n"
       << "                           nominal); observable = S-turns and speed\n"
-      << "                           changes before each outage (*_obs files)\n"
+      << "                           changes before each outage (*_obs files;\n"
+      << "                           nominal = *_nom files)\n"
       << "  --aiding {gnss|none}     aiding scheme (default: gnss)\n"
       << "                           none = IMU-only; auto-enables init\n"
       << "                                  from ground truth\n"
@@ -912,6 +921,7 @@ void print_usage(const char* prog) {
          "default 1)\n"
       << "  --init-from-truth        initialise state from truth columns\n"
       << "                           (default on when --aiding none)\n"
+      << "  --data-dir <path>        directory of the input CSVs\n"
       << "  --input <path>           input simulation CSV (overrides\n"
       << "                           --with-noise/--with-bias selection)\n"
       << "  --output-dir <path>      output directory for result CSVs\n"
@@ -1047,6 +1057,11 @@ bool parse_args(int argc, char** argv, Options& opts) {
     } else if (a == "--output-suffix") {
       if (!need_value(i, a)) return false;
       opts.output_suffix = argv[++i];
+    } else if (a == "--data-dir") {
+      if (!need_value(i, a)) return false;
+      opts.data_dir = argv[++i];
+      if (!opts.data_dir.empty() && opts.data_dir.back() != '/')
+        opts.data_dir.push_back('/');
     } else if (a == "--input") {
       if (!need_value(i, a)) return false;
       opts.input_file = argv[++i];
@@ -1074,8 +1089,9 @@ int main(int argc, char* argv[]) {
   // it.
   if (opts.input_file.empty()) {
     opts.input_file =
-        build_input_file(opts.imu_grade, opts.observable, opts.with_noise,
-                         opts.with_bias, opts.aiding_hz, opts.run);
+        build_input_file(opts.data_dir, opts.imu_grade, opts.observable,
+                         opts.with_noise, opts.with_bias, opts.aiding_hz,
+                         opts.run);
   }
 
   // No-aiding runs default to initialising at ground truth so the plot shows

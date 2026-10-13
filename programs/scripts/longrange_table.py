@@ -14,10 +14,12 @@ Pos [m], Vel [m/s], AccBias [m/s^2], GyrBias [rad/s].
 
 With --latex-dir DIR, it also writes LaTeX tables in the format of
 plot_3sigma.py (RMSE + % improvement over SE(3)+CB, attitude in deg, gyro
-bias in deg/s): longrange_rmse_all.tex, longrange_rmse_outage.tex and
-longrange_pos_end.tex.
+bias in deg/s): longrange_<tag>_rmse_all.tex, longrange_<tag>_rmse_outage.tex
+and longrange_<tag>_pos_end.tex. The tag (for example fog_obs) is also in the
+table labels and captions, so tables of different cases can be in one
+document.
 
-Usage: longrange_table.py <manifest.tsv> [--latex-dir DIR]
+Usage: longrange_table.py <manifest.tsv> [--latex-dir DIR] [--tag TAG]
 """
 import argparse
 import os
@@ -68,7 +70,12 @@ def latex_num(x):
     return rf"${m}\times10^{{{int(e)}}}$"
 
 
-def write_latex(rows, out_dir):
+# Caption text for each case-tag part
+CASE_TEXT = {"fog": "FOG IMU", "rlg": "RLG IMU",
+             "nom": "nominal profile", "obs": "observable profile"}
+
+
+def write_latex(rows, out_dir, tag):
     """Write the LaTeX tables (all / outage / outage-end position error)."""
     p3._latex_num = latex_num  # this table only; plot_3sigma is not changed
     runs = OrderedDict()       # combo label -> [dataframe per run]
@@ -88,15 +95,17 @@ def write_latex(rows, out_dir):
 
     os.makedirs(out_dir, exist_ok=True)
     note = "% Requires \\usepackage{booktabs} and \\usepackage{xcolor}.\n"
+    case = ", ".join(CASE_TEXT.get(p, p) for p in tag.split("_"))
+    pre = f"longrange_{tag}"
     for name, sel, what in (
             ("all", lambda d: d, "full flight"),
             ("outage", lambda d: d[d["gnss"] == 0], "GNSS outages only")):
         tex = p3.latex_full_table(datasets(sel), "group", n_runs)
         tex = tex.replace("Estimation RMSE and relative improvement (group).",
-                          f"Long-range RTK flight, {what}: estimation RMSE "
-                          "and relative improvement.")
-        tex = tex.replace("tab:rmse_group", f"tab:longrange_rmse_{name}")
-        with open(os.path.join(out_dir, f"longrange_rmse_{name}.tex"), "w") as fh:
+                          f"Long-range RTK flight ({case}), {what}: "
+                          "estimation RMSE and relative improvement.")
+        tex = tex.replace("tab:rmse_group", f"tab:{pre}_rmse_{name}")
+        with open(os.path.join(out_dir, f"{pre}_rmse_{name}.tex"), "w") as fh:
             fh.write(note + tex + "\n")
 
     # Position error norm at the end of each outage (RMS over the runs)
@@ -113,11 +122,11 @@ def write_latex(rows, out_dir):
     banner = [rf" & \multicolumn{{{n_out}}}{{c}}{{Outage length}} \\",
               rf"\cmidrule(lr){{2-{1 + n_out}}}"]
     tex = p3._latex_table(
-        "Long-range RTK flight: position error [m] at the end of each GNSS "
-        "outage." + p3._mc_note(n_runs),
-        "tab:longrange_pos_end", "l" + "c" * n_out, header, body,
+        f"Long-range RTK flight ({case}): position error [m] at the end of "
+        "each GNSS outage." + p3._mc_note(n_runs),
+        f"tab:{pre}_pos_end", "l" + "c" * n_out, header, body,
         banner=banner)
-    with open(os.path.join(out_dir, "longrange_pos_end.tex"), "w") as fh:
+    with open(os.path.join(out_dir, f"{pre}_pos_end.tex"), "w") as fh:
         fh.write(note + tex + "\n")
     print(f"wrote LaTeX tables to {out_dir}", file=sys.stderr)
 
@@ -142,11 +151,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("manifest")
     ap.add_argument("--latex-dir", default=None)
+    ap.add_argument("--tag", default="fog_nom",
+                    help="case tag <imu>_<nom|obs> for the LaTeX names")
     args = ap.parse_args()
     prec = int(os.environ.get("PREC", "3"))
     rows = [l.rstrip("\n").split("\t") for l in open(args.manifest) if l.strip()]
     if args.latex_dir:
-        write_latex(rows, os.path.expanduser(args.latex_dir))
+        write_latex(rows, os.path.expanduser(args.latex_dir), args.tag)
     combos = OrderedDict()   # (pose, bias, method) -> list of stats per run
     for _run, pose, bias, method, csv in rows:
         try:
