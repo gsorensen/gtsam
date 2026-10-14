@@ -580,6 +580,13 @@ def main():
              "tables average the squared error across all runs (reads "
              "gtsam_fork_test_*_runNN.csv).",
     )
+    parser.add_argument(
+        "--no-show",
+        action="store_true",
+        help="Never open the plot windows. Without it, they open only when "
+             "the script runs in a terminal (stdout is a TTY), so piped or "
+             "background runs do not wait for the windows to be closed.",
+    )
     args = parser.parse_args()
 
     # Figures are written to fig_dir (created if missing); CSVs are read from
@@ -663,7 +670,8 @@ def main():
     plot_lie_group_by_group(plot_datasets, args)
     plot_box(mc_all, args)
 
-    plt.show()
+    if not args.no_show and sys.stdout.isatty():
+        plt.show()
 
 
 def plot_main_grid(datasets, args, suffix=""):
