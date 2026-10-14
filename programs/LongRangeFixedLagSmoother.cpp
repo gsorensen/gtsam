@@ -49,6 +49,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "CovarianceFrames.hpp"
 #include "utils.hpp"
 
 using parnav::deg2rad;
@@ -805,23 +806,28 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
       acc_bias_err.push_back(ab_err);
       gyro_bias_err.push_back(gb_err);
 
-      // 3-sigma bounds from the marginal covariances.
-      // Legacy: Pose3 cov 6x6 [rot(3), pos(3)], Vel 3x3, Bias 6x6 [acc, gyro].
+      // 3-sigma bounds from the marginal covariances, in the frames of the
+      // logged errors: NED for position/velocity, Euler angles for the
+      // attitude (the marginals are in the body frame; CovarianceFrames.hpp).
+      // Legacy: Pose3 cov 6x6 [rot(3), pos(3)], Vel 3x3 (NED), Bias 6x6.
       // SE23:   ExtendedPose3 cov 9x9 [theta(3), nu(3), rho(3)], Bias 6x6.
       Eigen::Matrix<double, 15, 1> sig3;
       sig3.setZero();
       if (cov_ok) {
-        for (int k = 0; k < 3; ++k) {
-          sig3(k) = 3.0 * std::sqrt(x_cov(k, k));  // roll, pitch, yaw
-          if constexpr (UseSE23) {
-            sig3(6 + k) = 3.0 * std::sqrt(x_cov(3 + k, 3 + k));  // vel (nu)
-            sig3(3 + k) = 3.0 * std::sqrt(x_cov(6 + k, 6 + k));  // pos (rho)
-          } else {
-            sig3(3 + k) = 3.0 * std::sqrt(x_cov(3 + k, 3 + k));  // pos
-            sig3(6 + k) = 3.0 * std::sqrt(v_cov(k, k));          // vel
-          }
+        sig3.segment<3>(0) =
+            3.0 * parnav::sigmaEuler(R_est, x_cov.block<3, 3>(0, 0));
+        if constexpr (UseSE23) {
+          sig3.segment<3>(6) =
+              3.0 * parnav::sigmaNed(R_est, x_cov.block<3, 3>(3, 3));
+          sig3.segment<3>(3) =
+              3.0 * parnav::sigmaNed(R_est, x_cov.block<3, 3>(6, 6));
+        } else {
+          sig3.segment<3>(3) =
+              3.0 * parnav::sigmaNed(R_est, x_cov.block<3, 3>(3, 3));
+          sig3.segment<3>(6) = 3.0 * v_cov.diagonal().cwiseSqrt();  // NED
         }
-        for (int k = 0; k < 6; ++k) sig3(9 + k) = 3.0 * std::sqrt(b_cov(k, k));
+        for (int k = 0; k < 6; ++k)
+          sig3(9 + k) = 3.0 * std::sqrt(b_cov(k, k));  // IMU axes
       }
       three_sigma.push_back(sig3);
 

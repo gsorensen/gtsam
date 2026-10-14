@@ -54,6 +54,7 @@
 #include <vector>
 
 #include "AzimuthFactor.hpp"
+#include "CovarianceFrames.hpp"
 #include "ElevationFactor.hpp"
 #include "RangeFactor.hpp"
 
@@ -933,29 +934,35 @@ void run_estimation(
   std::vector<Eigen::Vector3d> att_sigma{Eigen::Vector3d::Zero()};
 
   // Propagated variance anchors (grow sigma while coasting on IMU).
-  Eigen::Vector3d last_pos_var = Eigen::Vector3d::Zero();
-  Eigen::Vector3d last_vel_var = Eigen::Vector3d::Zero();
-  Eigen::Vector3d last_att_var = Eigen::Vector3d::Zero();
+  // Marginal covariance blocks at the last keyframe (logging only): body
+  // frame for the attitude, the position and the SE23 velocity; NED for the
+  // legacy velocity (see CovarianceFrames.hpp).
+  Eigen::Matrix3d last_pos_cov = Eigen::Matrix3d::Zero();
+  Eigen::Matrix3d last_vel_cov = Eigen::Matrix3d::Zero();
+  Eigen::Matrix3d last_att_cov = Eigen::Matrix3d::Zero();
 
   // preintMeasCov diagonal block layout: legacy [theta,pos,vel]; se23
   // [theta,nu(vel),rho(pos)].
+  // Same approximation as before (keyframe marginal + preintegrated noise),
+  // with full blocks: the preintegrated blocks are in the current body frame,
+  // so the sums are rotated with the predicted attitude R to NED / Euler.
   auto propagated_sigmas = [&](Eigen::Vector3d& ps, Eigen::Vector3d& vs,
-                               Eigen::Vector3d& as) {
+                               Eigen::Vector3d& as, const gtsam::Rot3& R) {
     const auto C = preintegrated->preintMeasCov();
-    const Eigen::Vector3d att_v = C.template block<3, 3>(0, 0).diagonal();
-    Eigen::Vector3d pos_v, vel_v;
+    const Eigen::Matrix3d att_c = C.template block<3, 3>(0, 0);
+    Eigen::Matrix3d pos_c, vel_c;
     if constexpr (UseSE23) {
-      vel_v = C.template block<3, 3>(3, 3).diagonal();
-      pos_v = C.template block<3, 3>(6, 6).diagonal();
+      vel_c = C.template block<3, 3>(3, 3);
+      pos_c = C.template block<3, 3>(6, 6);
+      vs = parnav::sigmaNed(R, last_vel_cov + vel_c);
     } else {
-      pos_v = C.template block<3, 3>(3, 3).diagonal();
-      vel_v = C.template block<3, 3>(6, 6).diagonal();
+      pos_c = C.template block<3, 3>(3, 3);
+      vel_c = C.template block<3, 3>(6, 6);
+      const Eigen::Matrix3d Rm = R.matrix();
+      vs = (last_vel_cov + Rm * vel_c * Rm.transpose()).diagonal().cwiseSqrt();
     }
-    for (int k = 0; k < 3; ++k) {
-      ps[k] = std::sqrt(last_pos_var[k] + pos_v[k]);
-      vs[k] = std::sqrt(last_vel_var[k] + vel_v[k]);
-      as[k] = std::sqrt(last_att_var[k] + att_v[k]);
-    }
+    ps = parnav::sigmaNed(R, last_pos_cov + pos_c);
+    as = parnav::sigmaEuler(R, last_att_cov + att_c);
   };
 
   double accumulated_time = 0.0;
@@ -998,7 +1005,6 @@ void run_estimation(
       if (!has_meas) {
         // Coast: log the predicted state with propagated uncertainty.
         Eigen::Vector3d ps, vs, as;
-        propagated_sigmas(ps, vs, as);
         if constexpr (UseSE23) {
           gtsam::Se23 prop =
               preintegrated->predict(prev_state, prev_bias);
@@ -1011,6 +1017,7 @@ void run_estimation(
           est_p.push_back(prop.pose().translation());
           est_v.push_back(prop.v());
         }
+        propagated_sigmas(ps, vs, as, est_R.back());
         pos_sigma.push_back(ps);
         vel_sigma.push_back(vs);
         att_sigma.push_back(as);
@@ -1113,24 +1120,23 @@ void run_estimation(
       Eigen::Vector3d sv = Eigen::Vector3d::Zero();
       Eigen::Vector3d sa = Eigen::Vector3d::Zero();
       try {
+        // Marginals in the body frame -> NED / Euler (CovarianceFrames.hpp).
         gtsam::Matrix Cx = smoother.marginalCovariance(X(correction_count));
         if constexpr (UseSE23) {
           // ExtendedPose3 9x9: [theta(0-2), nu/vel(3-5), rho/pos(6-8)]
-          sa << std::sqrt(Cx(0, 0)), std::sqrt(Cx(1, 1)), std::sqrt(Cx(2, 2));
-          sv << std::sqrt(Cx(3, 3)), std::sqrt(Cx(4, 4)), std::sqrt(Cx(5, 5));
-          sp << std::sqrt(Cx(6, 6)), std::sqrt(Cx(7, 7)), std::sqrt(Cx(8, 8));
-          last_att_var << Cx(0, 0), Cx(1, 1), Cx(2, 2);
-          last_vel_var << Cx(3, 3), Cx(4, 4), Cx(5, 5);
-          last_pos_var << Cx(6, 6), Cx(7, 7), Cx(8, 8);
+          last_att_cov = Cx.block<3, 3>(0, 0);
+          last_vel_cov = Cx.block<3, 3>(3, 3);
+          last_pos_cov = Cx.block<3, 3>(6, 6);
+          sv = parnav::sigmaNed(R_est, last_vel_cov);
         } else {
           gtsam::Matrix Cv = smoother.marginalCovariance(V(correction_count));
-          sa << std::sqrt(Cx(0, 0)), std::sqrt(Cx(1, 1)), std::sqrt(Cx(2, 2));
-          sp << std::sqrt(Cx(3, 3)), std::sqrt(Cx(4, 4)), std::sqrt(Cx(5, 5));
-          sv << std::sqrt(Cv(0, 0)), std::sqrt(Cv(1, 1)), std::sqrt(Cv(2, 2));
-          last_att_var << Cx(0, 0), Cx(1, 1), Cx(2, 2);
-          last_pos_var << Cx(3, 3), Cx(4, 4), Cx(5, 5);
-          last_vel_var << Cv(0, 0), Cv(1, 1), Cv(2, 2);
+          last_att_cov = Cx.block<3, 3>(0, 0);
+          last_pos_cov = Cx.block<3, 3>(3, 3);
+          last_vel_cov = Cv.block<3, 3>(0, 0);  // NED already
+          sv = last_vel_cov.diagonal().cwiseSqrt();
         }
+        sa = parnav::sigmaEuler(R_est, last_att_cov);
+        sp = parnav::sigmaNed(R_est, last_pos_cov);
       } catch (const std::exception&) {
       }
       pos_sigma.push_back(sp);
@@ -1146,7 +1152,6 @@ void run_estimation(
               static_cast<long long>(idx), d.t[idx], e.what());
       preintegrated->resetIntegrationAndSetBias(prev_bias);
       Eigen::Vector3d ps, vs, as;
-      propagated_sigmas(ps, vs, as);
       if constexpr (UseSE23) {
         gtsam::Se23 prop =
             preintegrated->predict(prev_state, prev_bias);
@@ -1159,6 +1164,7 @@ void run_estimation(
         est_p.push_back(prop.pose().translation());
         est_v.push_back(prop.v());
       }
+      propagated_sigmas(ps, vs, as, est_R.back());
       pos_sigma.push_back(ps);
       vel_sigma.push_back(vs);
       att_sigma.push_back(as);

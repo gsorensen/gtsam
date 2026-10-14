@@ -45,3 +45,10 @@ find_package(nlohmann_json REQUIRED)
 target_link_libraries(parnav_extensions PUBLIC nlohmann_json::nlohmann_json)
 
 gtsam_apply_build_flags(parnav_extensions)
+
+# Unit tests of the extensions (only with GTSAM_BUILD_TESTS=ON).
+if(GTSAM_BUILD_TESTS)
+    add_executable(testCovarianceFrames tests/testCovarianceFrames.cpp)
+    target_link_libraries(testCovarianceFrames parnav_extensions gtsam CppUnitLite)
+    add_test(NAME testCovarianceFrames COMMAND testCovarianceFrames)
+endif()

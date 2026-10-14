@@ -47,6 +47,7 @@
 #include "AzimuthFactor.hpp"
 #include "ElevationFactor.hpp"
 #include "RangeFactor.hpp"
+#include "CovarianceFrames.hpp"
 #include "utils.hpp"
 
 using parnav::deg2rad;
@@ -773,57 +774,33 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
       acc_bias_err.push_back(ab_err);
       gyro_bias_err.push_back(gb_err);
 
-      // Extract 3-sigma bounds from marginal covariances.
-      // Legacy: Pose3 cov 6x6 [rot(3), pos(3)], Vel 3x3, Bias 6x6 [acc, gyro].
+      // Extract 3-sigma bounds from marginal covariances, in the frames of
+      // the logged errors: NED for position/velocity, Euler angles for the
+      // attitude (the marginals are in the body frame; CovarianceFrames.hpp).
+      // Legacy: Pose3 cov 6x6 [rot(3), pos(3)], Vel 3x3 (NED), Bias 6x6.
       // SE23:   ExtendedPose3 cov 9x9 [theta(3), nu(3), rho(3)], Bias 6x6.
       Eigen::Matrix<double, 15, 1> sig3;
       try {
+        gtsam::Matrix x_cov = smoother.marginalCovariance(X(correction_count));
+        gtsam::Matrix bias_cov =
+            smoother.marginalCovariance(B(correction_count));
+        Eigen::Vector3d s_att, s_pos, s_vel;
         if constexpr (UseSE23) {
-          gtsam::Matrix ext_cov =
-              smoother.marginalCovariance(X(correction_count));
-          gtsam::Matrix bias_cov =
-              smoother.marginalCovariance(B(correction_count));
-          // roll, pitch, yaw
-          sig3(0) = 3.0 * std::sqrt(ext_cov(0, 0));
-          sig3(1) = 3.0 * std::sqrt(ext_cov(1, 1));
-          sig3(2) = 3.0 * std::sqrt(ext_cov(2, 2));
-          // vel (nu block, 3-5)
-          sig3(6) = 3.0 * std::sqrt(ext_cov(3, 3));
-          sig3(7) = 3.0 * std::sqrt(ext_cov(4, 4));
-          sig3(8) = 3.0 * std::sqrt(ext_cov(5, 5));
-          // pos (rho block, 6-8)
-          sig3(3) = 3.0 * std::sqrt(ext_cov(6, 6));
-          sig3(4) = 3.0 * std::sqrt(ext_cov(7, 7));
-          sig3(5) = 3.0 * std::sqrt(ext_cov(8, 8));
-          sig3(9) = 3.0 * std::sqrt(bias_cov(0, 0));
-          sig3(10) = 3.0 * std::sqrt(bias_cov(1, 1));
-          sig3(11) = 3.0 * std::sqrt(bias_cov(2, 2));
-          sig3(12) = 3.0 * std::sqrt(bias_cov(3, 3));
-          sig3(13) = 3.0 * std::sqrt(bias_cov(4, 4));
-          sig3(14) = 3.0 * std::sqrt(bias_cov(5, 5));
+          s_att = parnav::sigmaEuler(R_est, x_cov.block<3, 3>(0, 0));
+          s_vel = parnav::sigmaNed(R_est, x_cov.block<3, 3>(3, 3));
+          s_pos = parnav::sigmaNed(R_est, x_cov.block<3, 3>(6, 6));
         } else {
-          gtsam::Matrix pose_cov =
-              smoother.marginalCovariance(X(correction_count));
           gtsam::Matrix vel_cov =
               smoother.marginalCovariance(V(correction_count));
-          gtsam::Matrix bias_cov =
-              smoother.marginalCovariance(B(correction_count));
-          sig3(0) = 3.0 * std::sqrt(pose_cov(0, 0));
-          sig3(1) = 3.0 * std::sqrt(pose_cov(1, 1));
-          sig3(2) = 3.0 * std::sqrt(pose_cov(2, 2));
-          sig3(3) = 3.0 * std::sqrt(pose_cov(3, 3));
-          sig3(4) = 3.0 * std::sqrt(pose_cov(4, 4));
-          sig3(5) = 3.0 * std::sqrt(pose_cov(5, 5));
-          sig3(6) = 3.0 * std::sqrt(vel_cov(0, 0));
-          sig3(7) = 3.0 * std::sqrt(vel_cov(1, 1));
-          sig3(8) = 3.0 * std::sqrt(vel_cov(2, 2));
-          sig3(9) = 3.0 * std::sqrt(bias_cov(0, 0));
-          sig3(10) = 3.0 * std::sqrt(bias_cov(1, 1));
-          sig3(11) = 3.0 * std::sqrt(bias_cov(2, 2));
-          sig3(12) = 3.0 * std::sqrt(bias_cov(3, 3));
-          sig3(13) = 3.0 * std::sqrt(bias_cov(4, 4));
-          sig3(14) = 3.0 * std::sqrt(bias_cov(5, 5));
+          s_att = parnav::sigmaEuler(R_est, x_cov.block<3, 3>(0, 0));
+          s_pos = parnav::sigmaNed(R_est, x_cov.block<3, 3>(3, 3));
+          s_vel = vel_cov.block<3, 3>(0, 0).diagonal().cwiseSqrt();  // NED
         }
+        sig3.segment<3>(0) = 3.0 * s_att;
+        sig3.segment<3>(3) = 3.0 * s_pos;
+        sig3.segment<3>(6) = 3.0 * s_vel;
+        for (int k = 0; k < 6; ++k)
+          sig3(9 + k) = 3.0 * std::sqrt(bias_cov(k, k));  // IMU axes
       } catch (const std::exception& e) {
         sig3.setZero();
       }

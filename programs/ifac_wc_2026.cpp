@@ -59,6 +59,7 @@
 #include "ExtendedPoseAttitudeFactor.hpp"
 #include "GPSFactorSE23.hpp"
 #include "RangeFactor.hpp"
+#include "CovarianceFrames.hpp"
 #include "utils.hpp"
 
 using parnav::deg2rad;
@@ -957,22 +958,24 @@ void run_estimation(const MultirotorData& d, const Options& opts) {
     est_ba.back() = prev_bias.accelerometer();
     est_bg.back() = prev_bias.gyroscope();
 
-    // Marginal sigmas
+    // Marginal sigmas, in the frames of the logged estimates: NED for
+    // position/velocity, Euler angles for the attitude (the marginals are
+    // in the body frame; see CovarianceFrames.hpp).
     Eigen::Vector3d sp = Eigen::Vector3d::Zero();
     Eigen::Vector3d sv = Eigen::Vector3d::Zero();
     Eigen::Vector3d sa = Eigen::Vector3d::Zero();
     try {
       if constexpr (UseSE23) {
         gtsam::Matrix C = smoother.marginalCovariance(X(correction_count));
-        sa << std::sqrt(C(0, 0)), std::sqrt(C(1, 1)), std::sqrt(C(2, 2));
-        sv << std::sqrt(C(3, 3)), std::sqrt(C(4, 4)), std::sqrt(C(5, 5));
-        sp << std::sqrt(C(6, 6)), std::sqrt(C(7, 7)), std::sqrt(C(8, 8));
+        sa = parnav::sigmaEuler(R_est, C.block<3, 3>(0, 0));
+        sv = parnav::sigmaNed(R_est, C.block<3, 3>(3, 3));
+        sp = parnav::sigmaNed(R_est, C.block<3, 3>(6, 6));
       } else {
         gtsam::Matrix Cp = smoother.marginalCovariance(X(correction_count));
         gtsam::Matrix Cv = smoother.marginalCovariance(V(correction_count));
-        sa << std::sqrt(Cp(0, 0)), std::sqrt(Cp(1, 1)), std::sqrt(Cp(2, 2));
-        sp << std::sqrt(Cp(3, 3)), std::sqrt(Cp(4, 4)), std::sqrt(Cp(5, 5));
-        sv << std::sqrt(Cv(0, 0)), std::sqrt(Cv(1, 1)), std::sqrt(Cv(2, 2));
+        sa = parnav::sigmaEuler(R_est, Cp.block<3, 3>(0, 0));
+        sp = parnav::sigmaNed(R_est, Cp.block<3, 3>(3, 3));
+        sv = Cv.block<3, 3>(0, 0).diagonal().cwiseSqrt();  // NED already
       }
     } catch (const std::exception&) {
       // fall through with zeros

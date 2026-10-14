@@ -12,14 +12,14 @@ all Monte Carlo runs and all outage keyframes (gnss == 0):
          < 3: conservative.
   s3   : mean norm of the 3-sigma vector [m, m/s or rad]
 
-Frames: the marginal covariances are in the local (right) tangent space,
-X_true = X_est * Exp(xi). So the attitude, the SE23 velocity and position,
-and the SE3 (Pose3) position are in the body frame; the SE3 velocity is a
-separate Vector3 in NED. The errors in the CSV are in NED (and Euler angles
-for the attitude), so they are rotated into the frame of each covariance with
-the estimated attitude before the test.
+Frames: the smoothers write the 3-sigma columns in the frames of the errors
+(NED position/velocity, Euler angles; CovarianceFrames.hpp). Result CSVs from
+before that fix have the raw marginals, which are in the body frame
+(attitude, SE23 velocity and position, Pose3 position; the SE3 velocity is
+NED). For those, use --old-frames: the errors are then rotated into the body
+frame with the estimated attitude before the test.
 
-Usage: longrange_consistency.py <manifest.tsv> [<manifest.tsv> ...]
+Usage: longrange_consistency.py [--old-frames] <manifest.tsv> [...]
 """
 import sys
 
@@ -52,6 +52,14 @@ def rot_zyx(roll, pitch, yaw):
     return R
 
 
+def errors_ned(df):
+    """Outage errors (pos, vel, att) and sigmas, both in NED / Euler angles."""
+    d = df[df["gnss"] == 0]
+    return {"Pos": (d[POS].to_numpy(), d[S_POS].to_numpy() / 3.0),
+            "Vel": (d[VEL].to_numpy(), d[S_VEL].to_numpy() / 3.0),
+            "Att": (d[ATT].to_numpy(), d[S_ATT].to_numpy() / 3.0)}
+
+
 def errors_in_cov_frame(df, pose):
     """Outage errors (pos, vel, att) in the frames of their covariances."""
     d = df[df["gnss"] == 0]
@@ -74,7 +82,9 @@ def errors_in_cov_frame(df, pose):
 
 
 def main():
-    for manifest in sys.argv[1:]:
+    args = sys.argv[1:]
+    old_frames = "--old-frames" in args
+    for manifest in [a for a in args if a != "--old-frames"]:
         rows = [l.rstrip("\n").split("\t") for l in open(manifest) if l.strip()]
         acc = {}  # (pose, bias, method) -> state -> list of (e, sigma)
         for _run, pose, bias, method, csv in rows:
@@ -83,7 +93,8 @@ def main():
             except Exception as ex:
                 print(f"skip {csv}: {ex}", file=sys.stderr)
                 continue
-            blocks = errors_in_cov_frame(df, pose)
+            blocks = (errors_in_cov_frame(df, pose) if old_frames
+                      else errors_ned(df))
             for st, es in blocks.items():
                 acc.setdefault((pose, bias, method), {}).setdefault(st, []).append(es)
 
