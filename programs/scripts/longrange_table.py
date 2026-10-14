@@ -72,7 +72,8 @@ def latex_num(x):
 
 # Caption text for each case-tag part
 CASE_TEXT = {"fog": "FOG IMU", "rlg": "RLG IMU",
-             "nom": "nominal profile", "obs": "observable profile"}
+             "nom": "nominal profile", "obs": "observable profile",
+             "single": "one IMU factor in each outage"}
 
 
 def write_latex(rows, out_dir, tag):

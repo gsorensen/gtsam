@@ -32,6 +32,7 @@
 #include <gtsam/navigation/NavState.h>
 #include <gtsam/nonlinear/ISAM2.h>
 #include <gtsam/nonlinear/IncrementalFixedLagSmoother.h>
+#include <gtsam/nonlinear/Marginals.h>
 #include <gtsam/nonlinear/NonlinearFactor.h>
 #include <gtsam/nonlinear/NonlinearFactorGraph.h>
 #include <gtsam/nonlinear/Values.h>
@@ -143,6 +144,10 @@ struct Options {
   // (default, matches SE_2(3); DR reconstructs to 0 on *_exact), true = GTSAM's
   // native NavState::update (global-acc). Ignored for --preint se23.
   bool legacy_use_gtsam_increment = false;
+  // --outage-factor: keyframes (default) = a keyframe with an IMU factor at
+  // each aiding step, also in an outage; single = no keyframe in an outage,
+  // one long IMU factor over the outage (output = preintegrated prediction).
+  bool single_outage_factor = false;
 };
 
 // ============================================================================
@@ -489,6 +494,7 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
   est_att.push_back(R0);
 
   int correction_count = 0;
+  size_t prev_key = 0;  // key of the last keyframe (the IMU factor's start)
 
   const auto start_time = std::chrono::system_clock::now();
 
@@ -617,90 +623,155 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
         continue;  // skip smoother update entirely
       }
 
-      graph.resize(0);
-      values.clear();
-      timestamps.clear();
-
-      // Add IMU factor
-      if constexpr (UseSE23) {
-        Factor imu_factor(X(correction_count - 1), X(correction_count),
-                          B(correction_count - 1), B(correction_count),
-                          *preintegrated);
-        graph.add(imu_factor);
-      } else {
-        Factor imu_factor(X(correction_count - 1), V(correction_count - 1),
-                          X(correction_count), V(correction_count),
-                          B(correction_count - 1), B(correction_count),
-                          *preintegrated);
-        graph.add(imu_factor);
-      }
-
-
-      // Predict + insert initial values
-      if constexpr (UseSE23) {
-        gtsam::Se23 prop_state =
-            preintegrated->predict(prev_state, prev_bias_estimate);
-        values.insert(X(correction_count), prop_state);
-        values.insert(B(correction_count), prev_bias_estimate);
-        timestamps[X(correction_count)] = timestamp;
-        timestamps[B(correction_count)] = timestamp;
-      } else {
-        gtsam::NavState prop_state =
-            preintegrated->predict(prev_state, prev_bias_estimate);
-        values.insert(X(correction_count), prop_state.pose());
-        values.insert(V(correction_count), prop_state.v());
-        values.insert(B(correction_count), prev_bias_estimate);
-        timestamps[X(correction_count)] = timestamp;
-        timestamps[V(correction_count)] = timestamp;
-        timestamps[B(correction_count)] = timestamp;
-      }
-
-      // GPS factor only when GNSS is available (NaN in an outage). The
-      // keyframe is added in both cases, so the IMU factors stay short.
+      // GPS factor only when GNSS is available (NaN in an outage).
       gtsam::Point3 gps_meas(gnss_pos(0, idx), gnss_pos(1, idx),
                              gnss_pos(2, idx));
       const bool gnss_ok = gps_meas.allFinite();
-      if (gnss_ok) {
-        if constexpr (UseSE23) {
-          graph.add(GPSFactorSE23(X(correction_count), gps_meas, gnss_noise));
+
+      // --outage-factor single: no keyframe in an outage. The preintegration
+      // continues from the last keyframe prev_key; the output is its
+      // prediction. --outage-factor keyframes: a keyframe at each step.
+      const bool skip_keyframe = opts.single_outage_factor && !gnss_ok;
+
+      // Bias predicted from the last keyframe: decays as exp(-T/tau) for GM,
+      // constant for CB (same model as the bias residual of the IMU factor).
+      auto predict_bias = [&]() -> BIAS {
+        if constexpr (std::is_same_v<BIAS, gtsam::imuBias::GaussMarkovBias>) {
+          const double T = preintegrated->deltaTij();
+          return BIAS(prev_bias_estimate.accelerometer() *
+                          std::exp(-T / prev_bias_estimate.tauAcc()),
+                      prev_bias_estimate.gyroscope() *
+                          std::exp(-T / prev_bias_estimate.tauGyro()),
+                      prev_bias_estimate.tauAcc(), prev_bias_estimate.tauGyro());
         } else {
-          graph.add(
-              gtsam::GPSFactor(X(correction_count), gps_meas, gnss_noise));
+          return prev_bias_estimate;
         }
-      }
+      };
 
-      // Update smoother
-      smoother.update(graph, values, timestamps);
+      // IMU factor from the last keyframe to key k.
+      auto make_imu_factor = [&](size_t k) {
+        if constexpr (UseSE23) {
+          return Factor(X(prev_key), X(k), B(prev_key), B(k), *preintegrated);
+        } else {
+          return Factor(X(prev_key), V(prev_key), X(k), V(k), B(prev_key),
+                        B(k), *preintegrated);
+        }
+      };
 
-      // Extract results
-      gtsam::Values result = smoother.calculateEstimate();
+      // Predicted state at key k from the last keyframe, into values.
+      auto insert_prediction = [&](gtsam::Values& vals, size_t k,
+                                   const BIAS& b) {
+        if constexpr (UseSE23) {
+          vals.insert(X(k), preintegrated->predict(prev_state, prev_bias_estimate));
+        } else {
+          gtsam::NavState s =
+              preintegrated->predict(prev_state, prev_bias_estimate);
+          vals.insert(X(k), s.pose());
+          vals.insert(V(k), s.v());
+        }
+        vals.insert(B(k), b);
+      };
+
       gtsam::Rot3 R_est;
       gtsam::Point3 p_est;
       gtsam::Vector3 v_est;
-      if constexpr (UseSE23) {
-        auto ext = result.at<gtsam::Se23>(X(correction_count));
-        prev_state = ext;
-        R_est = ext.rotation();
-        p_est = ext.x(1);
-        v_est = ext.x(0);
-      } else {
-        prev_state =
-            gtsam::NavState(result.at<gtsam::Pose3>(X(correction_count)),
-                            result.at<gtsam::Vector3>(V(correction_count)));
-        R_est = prev_state.pose().rotation();
-        p_est = prev_state.pose().translation();
-        v_est = prev_state.v();
-      }
-      prev_bias_estimate = result.at<BIAS>(B(correction_count));
+      BIAS bias_est;
+      gtsam::Matrix x_cov, v_cov, b_cov;  // v_cov: legacy only
+      bool cov_ok = true;
 
-      preintegrated->resetIntegrationAndSetBias(prev_bias_estimate);
+      if (skip_keyframe) {
+        // Prediction from the last keyframe. Its covariance: marginals of a
+        // copy of the smoother window plus the IMU factor to a temporary key,
+        // so it includes the uncertainty at the last keyframe.
+        bias_est = predict_bias();
+        const size_t k_tmp = correction_count;
+        gtsam::NonlinearFactorGraph g_tmp = smoother.getFactors();
+        g_tmp.add(make_imu_factor(k_tmp));
+        gtsam::Values v_tmp = smoother.calculateEstimate();
+        insert_prediction(v_tmp, k_tmp, bias_est);
+        if constexpr (UseSE23) {
+          const auto s = v_tmp.at<gtsam::Se23>(X(k_tmp));
+          R_est = s.rotation();
+          p_est = s.x(1);
+          v_est = s.x(0);
+        } else {
+          R_est = v_tmp.at<gtsam::Pose3>(X(k_tmp)).rotation();
+          p_est = v_tmp.at<gtsam::Pose3>(X(k_tmp)).translation();
+          v_est = v_tmp.at<gtsam::Vector3>(V(k_tmp));
+        }
+        try {
+          gtsam::Marginals marg(g_tmp, v_tmp, gtsam::Marginals::QR);
+          x_cov = marg.marginalCovariance(X(k_tmp));
+          if constexpr (!UseSE23) v_cov = marg.marginalCovariance(V(k_tmp));
+          b_cov = marg.marginalCovariance(B(k_tmp));
+        } catch (const std::exception& e) {
+          cov_ok = false;
+        }
+      } else {
+        graph.resize(0);
+        values.clear();
+        timestamps.clear();
+
+        // IMU factor from the last keyframe (one long factor after an
+        // outage in single mode) and the predicted initial values.
+        graph.add(make_imu_factor(correction_count));
+        insert_prediction(values, correction_count,
+                          opts.single_outage_factor ? predict_bias()
+                                                    : prev_bias_estimate);
+        timestamps[X(correction_count)] = timestamp;
+        if constexpr (!UseSE23) timestamps[V(correction_count)] = timestamp;
+        timestamps[B(correction_count)] = timestamp;
+
+        if (gnss_ok) {
+          if constexpr (UseSE23) {
+            graph.add(GPSFactorSE23(X(correction_count), gps_meas, gnss_noise));
+          } else {
+            graph.add(
+                gtsam::GPSFactor(X(correction_count), gps_meas, gnss_noise));
+          }
+        }
+
+        // Update smoother
+        smoother.update(graph, values, timestamps);
+
+        // Extract results
+        gtsam::Values result = smoother.calculateEstimate();
+        if constexpr (UseSE23) {
+          auto ext = result.at<gtsam::Se23>(X(correction_count));
+          prev_state = ext;
+          R_est = ext.rotation();
+          p_est = ext.x(1);
+          v_est = ext.x(0);
+        } else {
+          prev_state =
+              gtsam::NavState(result.at<gtsam::Pose3>(X(correction_count)),
+                              result.at<gtsam::Vector3>(V(correction_count)));
+          R_est = prev_state.pose().rotation();
+          p_est = prev_state.pose().translation();
+          v_est = prev_state.v();
+        }
+        prev_bias_estimate = result.at<BIAS>(B(correction_count));
+        bias_est = prev_bias_estimate;
+        prev_key = correction_count;
+
+        preintegrated->resetIntegrationAndSetBias(prev_bias_estimate);
+
+        try {
+          x_cov = smoother.marginalCovariance(X(correction_count));
+          if constexpr (!UseSE23)
+            v_cov = smoother.marginalCovariance(V(correction_count));
+          b_cov = smoother.marginalCovariance(B(correction_count));
+        } catch (const std::exception& e) {
+          cov_ok = false;
+        }
+      }
 
       // Store estimates
       est_pos.push_back(p_est);
       est_vel.push_back(v_est);
       est_att.push_back(R_est);
-      est_acc_bias.push_back(prev_bias_estimate.accelerometer());
-      est_gyro_bias.push_back(prev_bias_estimate.gyroscope());
+      est_acc_bias.push_back(bias_est.accelerometer());
+      est_gyro_bias.push_back(bias_est.gyroscope());
 
       // Compute errors
       Eigen::Vector3d p_err =
@@ -720,10 +791,10 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
 
       // Bias errors
       Eigen::Vector3d ab_err =
-          prev_bias_estimate.accelerometer() -
+          bias_est.accelerometer() -
           Eigen::Vector3d(true_ab(0, idx), true_ab(1, idx), true_ab(2, idx));
       Eigen::Vector3d gb_err =
-          prev_bias_estimate.gyroscope() -
+          bias_est.gyroscope() -
           Eigen::Vector3d(true_gb(0, idx), true_gb(1, idx), true_gb(2, idx));
 
       pos_err.push_back(p_err);
@@ -734,59 +805,23 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
       acc_bias_err.push_back(ab_err);
       gyro_bias_err.push_back(gb_err);
 
-      // Extract 3-sigma bounds from marginal covariances.
+      // 3-sigma bounds from the marginal covariances.
       // Legacy: Pose3 cov 6x6 [rot(3), pos(3)], Vel 3x3, Bias 6x6 [acc, gyro].
       // SE23:   ExtendedPose3 cov 9x9 [theta(3), nu(3), rho(3)], Bias 6x6.
       Eigen::Matrix<double, 15, 1> sig3;
-      try {
-        if constexpr (UseSE23) {
-          gtsam::Matrix ext_cov =
-              smoother.marginalCovariance(X(correction_count));
-          gtsam::Matrix bias_cov =
-              smoother.marginalCovariance(B(correction_count));
-          // roll, pitch, yaw
-          sig3(0) = 3.0 * std::sqrt(ext_cov(0, 0));
-          sig3(1) = 3.0 * std::sqrt(ext_cov(1, 1));
-          sig3(2) = 3.0 * std::sqrt(ext_cov(2, 2));
-          // vel (nu block, 3-5)
-          sig3(6) = 3.0 * std::sqrt(ext_cov(3, 3));
-          sig3(7) = 3.0 * std::sqrt(ext_cov(4, 4));
-          sig3(8) = 3.0 * std::sqrt(ext_cov(5, 5));
-          // pos (rho block, 6-8)
-          sig3(3) = 3.0 * std::sqrt(ext_cov(6, 6));
-          sig3(4) = 3.0 * std::sqrt(ext_cov(7, 7));
-          sig3(5) = 3.0 * std::sqrt(ext_cov(8, 8));
-          sig3(9) = 3.0 * std::sqrt(bias_cov(0, 0));
-          sig3(10) = 3.0 * std::sqrt(bias_cov(1, 1));
-          sig3(11) = 3.0 * std::sqrt(bias_cov(2, 2));
-          sig3(12) = 3.0 * std::sqrt(bias_cov(3, 3));
-          sig3(13) = 3.0 * std::sqrt(bias_cov(4, 4));
-          sig3(14) = 3.0 * std::sqrt(bias_cov(5, 5));
-        } else {
-          gtsam::Matrix pose_cov =
-              smoother.marginalCovariance(X(correction_count));
-          gtsam::Matrix vel_cov =
-              smoother.marginalCovariance(V(correction_count));
-          gtsam::Matrix bias_cov =
-              smoother.marginalCovariance(B(correction_count));
-          sig3(0) = 3.0 * std::sqrt(pose_cov(0, 0));
-          sig3(1) = 3.0 * std::sqrt(pose_cov(1, 1));
-          sig3(2) = 3.0 * std::sqrt(pose_cov(2, 2));
-          sig3(3) = 3.0 * std::sqrt(pose_cov(3, 3));
-          sig3(4) = 3.0 * std::sqrt(pose_cov(4, 4));
-          sig3(5) = 3.0 * std::sqrt(pose_cov(5, 5));
-          sig3(6) = 3.0 * std::sqrt(vel_cov(0, 0));
-          sig3(7) = 3.0 * std::sqrt(vel_cov(1, 1));
-          sig3(8) = 3.0 * std::sqrt(vel_cov(2, 2));
-          sig3(9) = 3.0 * std::sqrt(bias_cov(0, 0));
-          sig3(10) = 3.0 * std::sqrt(bias_cov(1, 1));
-          sig3(11) = 3.0 * std::sqrt(bias_cov(2, 2));
-          sig3(12) = 3.0 * std::sqrt(bias_cov(3, 3));
-          sig3(13) = 3.0 * std::sqrt(bias_cov(4, 4));
-          sig3(14) = 3.0 * std::sqrt(bias_cov(5, 5));
+      sig3.setZero();
+      if (cov_ok) {
+        for (int k = 0; k < 3; ++k) {
+          sig3(k) = 3.0 * std::sqrt(x_cov(k, k));  // roll, pitch, yaw
+          if constexpr (UseSE23) {
+            sig3(6 + k) = 3.0 * std::sqrt(x_cov(3 + k, 3 + k));  // vel (nu)
+            sig3(3 + k) = 3.0 * std::sqrt(x_cov(6 + k, 6 + k));  // pos (rho)
+          } else {
+            sig3(3 + k) = 3.0 * std::sqrt(x_cov(3 + k, 3 + k));  // pos
+            sig3(6 + k) = 3.0 * std::sqrt(v_cov(k, k));          // vel
+          }
         }
-      } catch (const std::exception& e) {
-        sig3.setZero();
+        for (int k = 0; k < 6; ++k) sig3(9 + k) = 3.0 * std::sqrt(b_cov(k, k));
       }
       three_sigma.push_back(sig3);
 
@@ -895,6 +930,10 @@ void print_usage(const char* prog) {
       << "                           changes before each outage (*_obs files;\n"
       << "                           nominal = *_nom files)\n"
       << "  --aiding {gnss|none}     aiding scheme (default: gnss)\n"
+      << "  --outage-factor {keyframes|single}  keyframes = a keyframe with an\n"
+      << "                           IMU factor each second, also in an outage\n"
+      << "                           (default); single = one long IMU factor\n"
+      << "                           over each outage\n"
       << "                           none = IMU-only; auto-enables init\n"
       << "                                  from ground truth\n"
       << "  --covmethod {brossard|ours|vanloan}  se23 process-noise method\n"
@@ -1011,6 +1050,18 @@ bool parse_args(int argc, char** argv, Options& opts) {
       else {
         std::cerr << "Unknown --profile value: " << v
                   << " (expected nominal|observable)\n";
+        return false;
+      }
+    } else if (a == "--outage-factor") {
+      if (!need_value(i, a)) return false;
+      std::string v = argv[++i];
+      if (v == "keyframes")
+        opts.single_outage_factor = false;
+      else if (v == "single")
+        opts.single_outage_factor = true;
+      else {
+        std::cerr << "Unknown --outage-factor value: " << v
+                  << " (expected keyframes|single)\n";
         return false;
       }
     } else if (a == "--imu") {

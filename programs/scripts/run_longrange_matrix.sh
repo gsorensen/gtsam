@@ -14,6 +14,8 @@
 #   IMU      fog (default, LCI-100 class) | rlg (HG9900 class)
 #   PROFILE  nominal (default) | observable (S-turns and speed changes
 #            before each outage; manoeuvre_mode in the generator)
+#   OUTAGE_FACTOR  keyframes (default) | single (one long IMU factor over each
+#            outage). single adds _single to the case tag.
 #   DATA_DIR input CSV dir (default parnav_ins_simulator/data)
 #   MC_RUNS  number of Monte Carlo runs (default: the number of noisy/biased
 #            data files for the case)
@@ -37,11 +39,15 @@ case "$IMU" in fog|rlg) ;; *) echo "Unknown IMU: $IMU (expected fog|rlg)" >&2; e
 PROFILE="${PROFILE:-nominal}"
 case "$PROFILE" in nominal) PTAG=nom ;; observable) PTAG=obs ;;
   *) echo "Unknown PROFILE: $PROFILE (expected nominal|observable)" >&2; exit 1 ;; esac
-TAG="${IMU}_${PTAG}"
+OUTAGE_FACTOR="${OUTAGE_FACTOR:-keyframes}"
+case "$OUTAGE_FACTOR" in keyframes) OSUF="" ;; single) OSUF="_single" ;;
+  *) echo "Unknown OUTAGE_FACTOR: $OUTAGE_FACTOR (expected keyframes|single)" >&2; exit 1 ;; esac
+DTAG="${IMU}_${PTAG}"        # data tag (input file names)
+TAG="${DTAG}${OSUF}"         # case tag (output names)
 DATA_DIR="${DATA_DIR:-/Users/ghms/ws/ntnu/parnav_ins_simulator/data}"
 if [[ -z "${MC_RUNS:-}" ]]; then
   MC_RUNS=$(find "$DATA_DIR" -maxdepth 1 -name \
-    "longrange_${TAG}_[0-9]*_100Hz_noisy_biased_aided_at_1Hz_cpp.csv" | wc -l | tr -d ' ')
+    "longrange_${DTAG}_[0-9]*_100Hz_noisy_biased_aided_at_1Hz_cpp.csv" | wc -l | tr -d ' ')
 fi
 OUT="${OUT:-$REPO/programs/scripts/results/longrange_$TAG}"
 FIG_DIR="${FIG_DIR:-$OUT/figures}"
@@ -52,7 +58,7 @@ mkdir -p "$OUT"
 source "$REPO/.venv/bin/activate" 2>/dev/null || true
 
 [[ -x "$BIN" ]] || { echo "Build first: cmake --build _build --target LongRangeFixedLagSmoother" >&2; exit 1; }
-[[ "$MC_RUNS" -gt 0 ]] || { echo "No data for $TAG in $DATA_DIR" >&2; exit 1; }
+[[ "$MC_RUNS" -gt 0 ]] || { echo "No data for $DTAG in $DATA_DIR" >&2; exit 1; }
 
 # method-label | preint | bias | extra-flags
 combos=(
@@ -66,7 +72,7 @@ MANIFEST="$OUT/manifest_$TAG.tsv"; : > "$MANIFEST"
 PLOT_MANIFEST="$OUT/manifest_plot_$TAG.tsv"; : > "$PLOT_MANIFEST"
 for r in $(seq 1 "$MC_RUNS"); do
   run=$(printf '%02d' "$r")
-  f="$DATA_DIR/longrange_${TAG}_${run}_100Hz_noisy_biased_aided_at_1Hz_cpp.csv"
+  f="$DATA_DIR/longrange_${DTAG}_${run}_100Hz_noisy_biased_aided_at_1Hz_cpp.csv"
   [[ -f "$f" ]] || { echo "MISSING dataset: $f" >&2; continue; }
   echo "$TAG run $run/$MC_RUNS" >&2
   # The four combinations of one run go in parallel.
@@ -78,12 +84,13 @@ for r in $(seq 1 "$MC_RUNS"); do
     # shellcheck disable=SC2086
     "$BIN" --imu "$IMU" --profile "$PROFILE" --data-dir "$DATA_DIR" --run "$r" \
       --preint "$preint" --bias "$bias" $extra \
-      --init-from-truth --output-dir "$OUT/" --output-suffix "$sfx" > "$log" 2>&1 \
+      --outage-factor "$OUTAGE_FACTOR" \
+      --init-from-truth --output-dir "$OUT/" --output-suffix "$OSUF$sfx" > "$log" 2>&1 \
       || echo "FAIL: run $run $pose $bias $label (see $log)" >&2 &
-    csv="$OUT/longrange_${TAG}_${bias}${s23}${sfx}.csv"
+    csv="$OUT/longrange_${DTAG}_${bias}${s23}${OSUF}${sfx}.csv"
     printf '%s\t%s\t%s\t%s\t%s\n' "$run" "$pose" "$bias" "$label" "$csv" >> "$MANIFEST"
     [[ "$r" = 1 ]] && printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
-      "LongRange_$PTAG" "$IMU" "$pose" "$bias" "$label" "$csv" >> "$PLOT_MANIFEST"
+      "LongRange_$PTAG$OSUF" "$IMU" "$pose" "$bias" "$label" "$csv" >> "$PLOT_MANIFEST"
   done
   wait
 done
