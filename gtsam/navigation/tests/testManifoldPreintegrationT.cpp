@@ -79,6 +79,37 @@ TEST(ManifoldPreintegrationT, GMBiasJacobian_Frozen_Gtsam) {
 }
 
 /* ************************************************************************* */
+// ConstantBodyImu finite-difference Jacobians over a long window. The delta
+// position grows to ~1e6 m (specific force incl. gravity, 600 s); taking the
+// differences about the large delta lost precision and inflated the vertical
+// position covariance, mainly through the attitude-to-position elements of A
+// (so gyro noise is needed to see it). The covariance propagated with A, B, C
+// of both legacy increments must agree (they differ only in the O(dt^2) mean
+// model).
+TEST(ManifoldPreintegrationT, LongWindowCovarianceFullMatchesGtsam) {
+  const double dt = 0.01, sigma_a = 3e-4, sigma_g = 1.5e-6;
+  const Vector3 acc(0.1, 0.05, -9.81), omega(0.001, -0.002, 0.01);
+  Matrix3 P_pos[2];
+  const PIM::LegacyIncrement incs[2] = {PIM::LegacyIncrement::ConstantBodyImu,
+                                        PIM::LegacyIncrement::GtsamStandard};
+  for (int m = 0; m < 2; ++m) {
+    PIM pim(testing::Params(), GMBias());
+    pim.setLegacyIncrement(incs[m]);
+    Matrix9 P = Matrix9::Zero(), A;
+    Matrix93 B, C;
+    for (int k = 0; k < 60000; ++k) {
+      pim.update(acc, omega, dt, &A, &B, &C);
+      P = A * P * A.transpose() +
+          B * (sigma_a * sigma_a / dt) * B.transpose() +
+          C * (sigma_g * sigma_g / dt) * C.transpose();
+    }
+    P_pos[m] = P.block<3, 3>(3, 3);
+  }
+  for (int i = 0; i < 3; ++i)
+    EXPECT_DOUBLES_EQUAL(P_pos[1](i, i), P_pos[0](i, i), 0.02 * P_pos[1](i, i));
+}
+
+/* ************************************************************************* */
 int main() {
   TestResult tr;
   return TestRegistry::runAllTests(tr);

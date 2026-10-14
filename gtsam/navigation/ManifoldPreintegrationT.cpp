@@ -161,26 +161,36 @@ void ManifoldPreintegrationT<Bias>::update(const Vector3& measuredAcc,
   //     A = d(newX)/d(oldX), B = d(newX)/d(acc), C = d(newX)/d(omega). Using FD
   //     keeps them consistent with the constant-body-IMU mean (the SE_2(3) path
   //     likewise finite-differences its input Jacobian).
+  //     The step is affine in the position and velocity of oldX, so A, B, C
+  //     depend only on its attitude: take the differences about
+  //     X0 = (R_old, 0, 0). About oldX itself they lose precision over long
+  //     windows, where the delta position grows to ~1e6 m (the specific force
+  //     includes gravity) and eps = 1e-6 differences of such values are
+  //     round-off; this inflated the vertical position covariance.
+  const NavState oldX0(oldX.attitude(), Point3::Zero(), Vector3::Zero());
+  const NavState newX0 = cbiMeanStep(oldX0, acc, omega, dt);
   const double eps = 1e-6, inv2e = 1.0 / (2.0 * eps);
   for (int i = 0; i < 9; ++i) {
     Vector9 d = Vector9::Zero();
     d(i) = eps;
-    A->col(i) = newX.localCoordinates(cbiMeanStep(oldX.retract(d), acc, omega,
-                                                  dt)) *
+    A->col(i) = newX0.localCoordinates(cbiMeanStep(oldX0.retract(d), acc,
+                                                   omega, dt)) *
                     inv2e -
-                newX.localCoordinates(cbiMeanStep(oldX.retract(-d), acc, omega,
-                                                  dt)) *
+                newX0.localCoordinates(cbiMeanStep(oldX0.retract(-d), acc,
+                                                   omega, dt)) *
                     inv2e;
   }
   for (int j = 0; j < 3; ++j) {
     Vector3 e = Vector3::Zero();
     e(j) = eps;
-    B->col(j) = (newX.localCoordinates(cbiMeanStep(oldX, acc + e, omega, dt)) -
-                 newX.localCoordinates(cbiMeanStep(oldX, acc - e, omega, dt))) *
-                inv2e;
-    C->col(j) = (newX.localCoordinates(cbiMeanStep(oldX, acc, omega + e, dt)) -
-                 newX.localCoordinates(cbiMeanStep(oldX, acc, omega - e, dt))) *
-                inv2e;
+    B->col(j) =
+        (newX0.localCoordinates(cbiMeanStep(oldX0, acc + e, omega, dt)) -
+         newX0.localCoordinates(cbiMeanStep(oldX0, acc - e, omega, dt))) *
+        inv2e;
+    C->col(j) =
+        (newX0.localCoordinates(cbiMeanStep(oldX0, acc, omega + e, dt)) -
+         newX0.localCoordinates(cbiMeanStep(oldX0, acc, omega - e, dt))) *
+        inv2e;
   }
 
   deltaTij_ += dt;
