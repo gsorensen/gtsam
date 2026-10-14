@@ -584,31 +584,24 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
         acc_bias_err.push_back(ab_err);
         gyro_bias_err.push_back(gb_err);
 
-        // 3-sigma directly from the preintegrated measurement covariance.
+        // 3-sigma from the preintegrated measurement covariance. It is in the
+        // body frame at the predicted state (right perturbation of the delta,
+        // R_i * dR = R_j; checked by Monte Carlo for both preintegrators), so
+        // it is rotated with R_est to NED / Euler (CovarianceFrames.hpp).
         Eigen::Matrix<double, 15, 15> cov = preintegrated->preintMeasCov();
         Eigen::Matrix<double, 15, 1> sig3;
-        // roll/pitch/yaw
-        sig3(0) = 3.0 * std::sqrt(cov(0, 0));
-        sig3(1) = 3.0 * std::sqrt(cov(1, 1));
-        sig3(2) = 3.0 * std::sqrt(cov(2, 2));
+        sig3.segment<3>(0) =
+            3.0 * parnav::sigmaEuler(R_est, cov.block<3, 3>(0, 0));
         if constexpr (UseSE23) {
           // SE23: vel at 3-5, pos at 6-8.
-          sig3(6) = 3.0 * std::sqrt(cov(3, 3));
-          sig3(7) = 3.0 * std::sqrt(cov(4, 4));
-          sig3(8) = 3.0 * std::sqrt(cov(5, 5));
-          sig3(3) = 3.0 * std::sqrt(cov(6, 6));
-          sig3(4) = 3.0 * std::sqrt(cov(7, 7));
-          sig3(5) = 3.0 * std::sqrt(cov(8, 8));
+          sig3.segment<3>(6) = 3.0 * parnav::sigmaNed(R_est, cov.block<3, 3>(3, 3));
+          sig3.segment<3>(3) = 3.0 * parnav::sigmaNed(R_est, cov.block<3, 3>(6, 6));
         } else {
           // Legacy: pos at 3-5, vel at 6-8.
-          sig3(3) = 3.0 * std::sqrt(cov(3, 3));
-          sig3(4) = 3.0 * std::sqrt(cov(4, 4));
-          sig3(5) = 3.0 * std::sqrt(cov(5, 5));
-          sig3(6) = 3.0 * std::sqrt(cov(6, 6));
-          sig3(7) = 3.0 * std::sqrt(cov(7, 7));
-          sig3(8) = 3.0 * std::sqrt(cov(8, 8));
+          sig3.segment<3>(3) = 3.0 * parnav::sigmaNed(R_est, cov.block<3, 3>(3, 3));
+          sig3.segment<3>(6) = 3.0 * parnav::sigmaNed(R_est, cov.block<3, 3>(6, 6));
         }
-        // Bias blocks (same layout for both): acc 9-11, gyro 12-14.
+        // Bias blocks (same layout for both, IMU axes): acc 9-11, gyro 12-14.
         for (int k = 0; k < 6; ++k)
           sig3(9 + k) = 3.0 * std::sqrt(cov(9 + k, 9 + k));
         three_sigma.push_back(sig3);
