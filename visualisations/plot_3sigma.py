@@ -581,6 +581,12 @@ def main():
              "gtsam_fork_test_*_runNN.csv).",
     )
     parser.add_argument(
+        "--no-figures",
+        action="store_true",
+        help="Only print and write the RMSE tables; make no figures (the "
+             "runners make the figures with programs/scripts/matlab).",
+    )
+    parser.add_argument(
         "--no-show",
         action="store_true",
         help="Never open the plot windows. Without it, they open only when "
@@ -655,6 +661,9 @@ def main():
         out_dir = write_latex_tables(mc_datasets, args.rmse, args.latex_dir,
                                      args.mc_runs)
         print(f"\nLaTeX tables written to {out_dir}")
+
+    if args.no_figures:
+        return
 
     # Downsample the first-run dataframes for the time-series figures (keeps
     # very high-rate datasets renderable; RMSE tables use the full data).

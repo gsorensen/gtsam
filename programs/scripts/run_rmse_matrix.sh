@@ -114,14 +114,16 @@ done
 
 python "$TABLE_PY" "$MANIFEST" | tee "$OUT/rmse_matrix.tsv"
 
-# 3-sigma error plots (PNG+PDF+SVG, saved never displayed) go to the Overleaf
+# 3-sigma error plots (PNG+PDF, MATLAB) go to the Overleaf
 # figures folder. PLOTS=0 to skip. The plotter only writes its own named files
 # and figures_appendix.tex -- it deletes nothing else in FIG_DIR.
 if [ "${PLOTS:-1}" = 1 ]; then
   mkdir -p "$FIG_DIR"
-  python "$REPO/programs/scripts/plot_rmse_matrix_sigma.py" \
-    "$MANIFEST" "$FIG_DIR" --ylim "$YLIM" --tex-relpath "$TEX_RELPATH" >&2
+  # MATLAB figures (programs/scripts/matlab).
+  "${MATLAB:-/Applications/MATLAB_R2025b.app/bin/matlab}" -batch \
+    "addpath('$REPO/programs/scripts/matlab'); plot_rmse_matrix_ml('$MANIFEST', '$FIG_DIR', '$YLIM', '$TEX_RELPATH')" 2>&1 \
+    | { grep -v "Directory access\|Vectorized\|unexpected results\|performance\|matlab:warning\|MATLAB:print\|message again" || true; } >&2
 fi
 echo >&2 "Table + per-run CSVs/logs in $OUT ; paste $OUT/rmse_matrix.tsv into Excel."
-echo >&2 "Figures (png/pdf/svg) + figures_appendix.tex in $FIG_DIR."
+echo >&2 "Figures (png/pdf) + figures_appendix.tex in $FIG_DIR."
 echo >&2 "Add \\input{$TEX_RELPATH/figures_appendix.tex} to your appendix once."

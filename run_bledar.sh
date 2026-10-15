@@ -127,8 +127,17 @@ if [[ -f "$VENV/bin/activate" ]]; then
   # shellcheck disable=SC1091
   source "$VENV/bin/activate"
 fi
-PLOT_ARGS=(--rmse "$RMSE" --result-prefix bledar_ --scenario "bledar_$AIDING")
+PLOT_ARGS=(--rmse "$RMSE" --result-prefix bledar_ --scenario "bledar_$AIDING" --no-figures)
 [[ -n "$OUTPUT_DIR" ]] && PLOT_ARGS+=(--dir "$OUTPUT_DIR")
 [[ -n "$FIG_DIR" ]] && PLOT_ARGS+=(--fig-dir "$FIG_DIR")
 [[ -n "$LATEX_DIR" ]] && PLOT_ARGS+=(--latex-dir "$LATEX_DIR")
 python "$PLOTTER" "${PLOT_ARGS[@]}"
+# Figures with MATLAB (programs/scripts/matlab), in the same folder that
+# plot_3sigma.py used: <fig-dir or its default>/<scenario>.
+MATLAB="${MATLAB:-/Applications/MATLAB_R2025b.app/bin/matlab}"
+FIG_OUT="${FIG_DIR:-$(python -c "import os, sys; sys.path.insert(0, '$REPO/visualisations'); import plot_3sigma as p; print(os.path.expanduser(p.FIG_DIR))")}/bledar_$AIDING"
+RES_DIR="${OUTPUT_DIR:-/Users/ghms/ws/ntnu/parnav_ins_simulator/results}"
+mkdir -p "$FIG_OUT"
+"$MATLAB" -batch "addpath('$REPO/programs/scripts/matlab'); plot_3sigma_ml('$RES_DIR', 'bledar_', '$FIG_OUT', 1)" 2>&1 \
+  | { grep -v "Directory access\|Vectorized\|unexpected results\|performance\|matlab:warning\|MATLAB:print\|message again" || true; }
+
