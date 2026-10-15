@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Unknown-initial-heading test on the BLEDAR flight (run_bledar_yaw_init.sh).
 
-Reference attitude: the DUNE autopilot (aiding_proper/dune_attitude.csv,
-export_dune_attitude.m). Its yaw has an offset to the true heading; it is
+Reference attitude: the DUNE autopilot (aiding_proper/dune_state.csv,
+export_dune_state.m, DUNE time corrected to the SentiBoard time). Its yaw has an offset to the true heading; it is
 estimated as the circular mean of (DUNE yaw - estimated yaw) over the flight
 (--offset-window) of the run with no yaw offset, lag 5 s, SE23, and then
 removed. DUNE itself has yaw errors of a few degrees (up to ~7 deg, with
@@ -28,7 +28,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
-REF = "/Users/ghms/ws/ntnu/parnav/ieee_fusion_cs_df_data/aiding_proper/dune_attitude.csv"
+REF = "/Users/ghms/ws/ntnu/parnav/ieee_fusion_cs_df_data/aiding_proper/dune_state.csv"
 WINDOWS = [(10, 240), (240, 300), (300, 400), (400, 1370)]  # from 10 s: before
 # the first update (~6 s), run_bledar logs a sigma without the prior
 WNAME = ["ground", "take-off", "early flight", "flight"]

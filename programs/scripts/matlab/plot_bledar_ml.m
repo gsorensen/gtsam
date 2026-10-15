@@ -2,12 +2,13 @@ function plot_bledar_ml(results_dir, fig_dir, name, t_from, dune_dir, yaw_off_de
 %PLOT_BLEDAR_ML BLEDAR (run_bledar) against the DUNE autopilot, which is
 %   independent of the RTK aiding: error and shaded 3-sigma band for the four
 %   filters, from t_from (e.g. 400 s, the PARS handover; default 10 s).
-%   Position and velocity against DUNE (dune_state.csv, export_dune_state.m;
-%   DUNE has a nearly constant position bias of ~(-3.7, 4.3, 3.1) m to RTK,
-%   which is not removed). Attitude against DUNE (dune_attitude.csv,
-%   export_dune_attitude.m) with the constant DUNE yaw offset yaw_off_deg
-%   (default +2.31 deg) removed; DUNE roll and pitch differ from the
-%   estimate by ~1 deg, so they are only indicative.
+%   Position, velocity and attitude against DUNE (dune_state.csv,
+%   export_dune_state.m, DUNE time corrected to the SentiBoard time).
+%   The DUNE position has a nearly constant offset to RTK (standalone GNSS);
+%   its mean (dune_offset.csv: mean DUNE - RTK) is removed from the DUNE
+%   position. The constant DUNE yaw offset yaw_off_deg (default +2.31 deg)
+%   is removed; DUNE roll and pitch differ from the estimate by ~1 deg, so
+%   they are only indicative.
 %   Reads <results_dir>/bledar_{cb,gm}[_se23].csv. Output:
 %     <fig_dir>/<name>_error_3sigma.{pdf,png}  3x3: position, velocity, attitude
 %     <fig_dir>/<name>_rms_dune.tsv            RMS error against DUNE
@@ -17,11 +18,15 @@ if nargin < 5 || isempty(dune_dir)
 end
 if nargin < 6 || isempty(yaw_off_deg), yaw_off_deg = 2.31; end
 S = pp_style();
-A = pp_read(fullfile(dune_dir, 'dune_attitude.csv'));
 N = pp_read(fullfile(dune_dir, 'dune_state.csv'));
-ref = struct('t_att', A.time, 'roll', A.roll, 'pitch', A.pitch, ...
-             'yaw', unwrap(A.yaw) - deg2rad(yaw_off_deg), 't_nav', N.time, ...
-             'pos_n', N.pn, 'pos_e', N.pe, 'pos_d', N.pd, ...
+O = pp_read(fullfile(dune_dir, 'dune_offset.csv'));
+fprintf(['DUNE position offset to RTK (mean DUNE - RTK, %d epochs, %.0f..%.0f s): ' ...
+         '[%.2f %.2f %.2f] m. Removed from the DUNE position.\n'], ...
+        O.n, O.t0, O.t1, O.pn, O.pe, O.pd);
+fprintf('DUNE yaw offset %+.2f deg. Removed from the DUNE yaw.\n', yaw_off_deg);
+ref = struct('t_att', N.time, 'roll', N.roll, 'pitch', N.pitch, ...
+             'yaw', unwrap(N.yaw) - deg2rad(yaw_off_deg), 't_nav', N.time, ...
+             'pos_n', N.pn - O.pn, 'pos_e', N.pe - O.pe, 'pos_d', N.pd - O.pd, ...
              'vel_n', N.vn, 'vel_e', N.ve, 'vel_d', N.vd);
 keys = {'SE3', 'cb', ''; 'SE3', 'gm', ''; 'SE23', 'cb', '_se23'; 'SE23', 'gm', '_se23'};
 series = struct('T', {}, 'label', {}, 'color', {});
