@@ -117,6 +117,10 @@ struct Options {
   double init_yaw_offset_deg = 0.0; // --init-yaw-offset: rotate the initial
                                     // attitude about the vertical [deg]
   int output_stride = 1;            // --output-stride: write every Nth row
+  double start_time = 0.0;          // --start-time: skip the data before [s]
+  bool has_init_state = false;      // --init-state pn,pe,pd,vn,ve,vd,r,p,y
+  double init_state[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};  // [m, m/s, deg]
+  double init_att_sigma_deg[3] = {0, 0, 0};  // --init-att-sigma; 0 = default
   // Yaw of the dual-antenna baseline (moving base -> rover) in the body frame
   // [deg]. Measured in flight against the estimated attitude: -17.8 deg.
   double baseline_body_yaw_deg = -17.8;
@@ -209,6 +213,10 @@ static void print_usage(const char* prog) {
       << "  --init-yaw-offset <deg>     add a yaw error to the initial attitude\n"
       << "  --lag <s>                   smoother lag (default 5)\n"
       << "  --output-stride <N>         write every Nth result row (default 1)\n"
+      << "  --start-time <s>            start the estimation at this time\n"
+      << "  --init-state pn,pe,pd,vn,ve,vd,roll,pitch,yaw  initial state\n"
+      << "                              [m, m/s, deg] (before --init-yaw-offset)\n"
+      << "  --init-att-sigma r,p,y      attitude prior sigmas [deg] (default 180)\n"
       << "  --baseline-body-yaw <deg>   dual-antenna baseline yaw in the body\n"
       << "                              frame (default -17.8)\n"
       << "  --bias-prior-gyro <deg/h>   gyro bias prior sigma (default 4 with\n"
@@ -393,6 +401,26 @@ static bool parse_args(int argc, char** argv, Options& o) {
     } else if (a == "--init-yaw-offset") {
       if (!need(i, "--init-yaw-offset")) return false;
       o.init_yaw_offset_deg = std::stod(argv[++i]);
+    } else if (a == "--start-time") {
+      if (!need(i, "--start-time")) return false;
+      o.start_time = std::stod(argv[++i]);
+    } else if (a == "--init-state") {
+      if (!need(i, "--init-state")) return false;
+      double* x = o.init_state;
+      if (std::sscanf(argv[++i], "%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf", &x[0],
+                      &x[1], &x[2], &x[3], &x[4], &x[5], &x[6], &x[7],
+                      &x[8]) != 9) {
+        std::cerr << "--init-state expects 9 comma-separated values\n";
+        return false;
+      }
+      o.has_init_state = true;
+    } else if (a == "--init-att-sigma") {
+      if (!need(i, "--init-att-sigma")) return false;
+      double* x = o.init_att_sigma_deg;
+      if (std::sscanf(argv[++i], "%lf,%lf,%lf", &x[0], &x[1], &x[2]) != 3) {
+        std::cerr << "--init-att-sigma expects r,p,y [deg]\n";
+        return false;
+      }
     } else if (a == "--lag") {
       if (!need(i, "--lag")) return false;
       o.lag = std::stod(argv[++i]);
@@ -839,13 +867,30 @@ void run_estimation(
   gtsam::Rot3 R0 = (opts.init_attitude_static && d.have_R_static)
                        ? d.R_static
                        : gtsam::Rot3::Identity();
-  // Experiment: initial yaw error (rotation about the NED down axis).
-  R0 = gtsam::Rot3::Yaw(deg2rad(opts.init_yaw_offset_deg)) * R0;
   gtsam::Point3 p0 = gtsam::Point3::Zero();
   gtsam::Vector3 v0 = gtsam::Vector3::Zero();
+  if (opts.has_init_state) {  // experiment: initial state at --start-time
+    const double* x = opts.init_state;
+    p0 = gtsam::Point3(x[0], x[1], x[2]);
+    v0 = gtsam::Vector3(x[3], x[4], x[5]);
+    R0 = gtsam::Rot3::Ypr(deg2rad(x[8]), deg2rad(x[7]), deg2rad(x[6]));
+  }
+  // Experiment: initial yaw error (rotation about the NED down axis).
+  R0 = gtsam::Rot3::Yaw(deg2rad(opts.init_yaw_offset_deg)) * R0;
   gtsam::Pose3 pose0(R0, p0);
-  const double A_pos = 2.5, A_vel = 0.5, A_att_rp = deg2rad(180.0);
-  const double A_pos_z = 5.0, A_yaw = deg2rad(180.0);
+  const double A_pos = 2.5, A_vel = 0.5, A_pos_z = 5.0;
+  double A_att_rp = deg2rad(180.0), A_att_p = A_att_rp, A_yaw = deg2rad(180.0);
+  if (opts.init_att_sigma_deg[0] > 0.0) {
+    A_att_rp = deg2rad(opts.init_att_sigma_deg[0]);
+    A_att_p = deg2rad(opts.init_att_sigma_deg[1]);
+    A_yaw = deg2rad(opts.init_att_sigma_deg[2]);
+  }
+  // First sample of the estimation (--start-time); 0 = all data.
+  size_t i0 = 0;
+  while (opts.start_time > 0.0 && i0 + 1 < d.t.size() &&
+         d.t[i0] < opts.start_time)
+    ++i0;
+  const double t0_key = (i0 > 0) ? d.t[i0] : 0.0;
   // Bias prior. Without static calibration it must cover the full turn-on
   // bias (~6 mg, ~200 deg/h). With calibration only the in-run residual
   // remains: gyro at most ~4 deg/h (datasheet), accel z < 1 mg (1 mg prior).
@@ -891,7 +936,7 @@ void run_estimation(
 
   if constexpr (UseSE23) {
     auto epose_noise = gtsam::noiseModel::Diagonal::Sigmas(
-        (gtsam::Vector(9) << A_att_rp, A_att_rp, A_yaw, A_vel, A_vel, A_vel,
+        (gtsam::Vector(9) << A_att_rp, A_att_p, A_yaw, A_vel, A_vel, A_vel,
          A_pos, A_pos, A_pos_z)
             .finished());
     gtsam::Se23 ext0(R0, v0, p0);
@@ -899,11 +944,11 @@ void run_estimation(
     graph.addPrior<BIAS>(B(0), prior_bias, bias_noise);
     values.insert(X(0), ext0);
     values.insert(B(0), prior_bias);
-    timestamps[X(0)] = 0.0;
-    timestamps[B(0)] = 0.0;
+    timestamps[X(0)] = t0_key;
+    timestamps[B(0)] = t0_key;
   } else {
     auto pose_noise = gtsam::noiseModel::Diagonal::Sigmas(
-        (gtsam::Vector(6) << A_att_rp, A_att_rp, A_yaw, A_pos, A_pos, A_pos_z)
+        (gtsam::Vector(6) << A_att_rp, A_att_p, A_yaw, A_pos, A_pos, A_pos_z)
             .finished());
     auto vel_noise = gtsam::noiseModel::Isotropic::Sigma(3, A_vel);
     graph.addPrior<gtsam::Pose3>(X(0), pose0, pose_noise);
@@ -912,9 +957,9 @@ void run_estimation(
     values.insert(X(0), pose0);
     values.insert(V(0), v0);
     values.insert(B(0), prior_bias);
-    timestamps[X(0)] = 0.0;
-    timestamps[V(0)] = 0.0;
-    timestamps[B(0)] = 0.0;
+    timestamps[X(0)] = t0_key;
+    timestamps[V(0)] = t0_key;
+    timestamps[B(0)] = t0_key;
   }
   smoother.update(graph, values, timestamps);
 
@@ -950,6 +995,16 @@ void run_estimation(
   std::vector<Eigen::Vector3d> pos_sigma{Eigen::Vector3d::Zero()};
   std::vector<Eigen::Vector3d> vel_sigma{Eigen::Vector3d::Zero()};
   std::vector<Eigen::Vector3d> att_sigma{Eigen::Vector3d::Zero()};
+  // --start-time: placeholders for the skipped samples, so that the arrays
+  // stay aligned with d.t (the output rows before the start are not valid).
+  for (size_t k = 0; k < i0; ++k) {
+    est_R.push_back(R0);
+    est_p.push_back(p0);
+    est_v.push_back(v0);
+    pos_sigma.push_back(Eigen::Vector3d::Zero());
+    vel_sigma.push_back(Eigen::Vector3d::Zero());
+    att_sigma.push_back(Eigen::Vector3d::Zero());
+  }
 
   // Propagated variance anchors (grow sigma while coasting on IMU).
   // Marginal covariance blocks at the last keyframe (logging only): body
@@ -989,7 +1044,7 @@ void run_estimation(
   const auto N = static_cast<int64_t>(d.t.size());
   bool aborted_early = false;
 
-  for (int64_t idx = 1; idx < N; ++idx) try {
+  for (int64_t idx = static_cast<int64_t>(i0) + 1; idx < N; ++idx) try {
       const double dt = d.t[idx] - d.t[idx - 1];
       accumulated_time += dt;
       const double t_now = d.t[idx];
