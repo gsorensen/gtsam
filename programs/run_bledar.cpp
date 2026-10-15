@@ -112,6 +112,11 @@ struct Options {
   // levelling, yaw from the dual-antenna baseline). The prior sigma is the same
   // for both.
   bool init_attitude_static = false;
+  // Experiment options (defaults keep the standard results):
+  double lag = 5.0;                 // --lag: smoother lag [s]
+  double init_yaw_offset_deg = 0.0; // --init-yaw-offset: rotate the initial
+                                    // attitude about the vertical [deg]
+  int output_stride = 1;            // --output-stride: write every Nth row
   // Yaw of the dual-antenna baseline (moving base -> rover) in the body frame
   // [deg]. Measured in flight against the estimated attitude: -17.8 deg.
   double baseline_body_yaw_deg = -17.8;
@@ -201,6 +206,9 @@ static void print_usage(const char* prog) {
       << "                              (default off)\n"
       << "  --init-attitude {identity|static}  initial attitude value\n"
       << "                              (default identity)\n"
+      << "  --init-yaw-offset <deg>     add a yaw error to the initial attitude\n"
+      << "  --lag <s>                   smoother lag (default 5)\n"
+      << "  --output-stride <N>         write every Nth result row (default 1)\n"
       << "  --baseline-body-yaw <deg>   dual-antenna baseline yaw in the body\n"
       << "                              frame (default -17.8)\n"
       << "  --bias-prior-gyro <deg/h>   gyro bias prior sigma (default 4 with\n"
@@ -382,6 +390,15 @@ static bool parse_args(int argc, char** argv, Options& o) {
       if (v == "on") o.earth_rate = true;
       else if (v == "off") o.earth_rate = false;
       else { std::cerr << "Unknown --earth-rate " << v << "\n"; return false; }
+    } else if (a == "--init-yaw-offset") {
+      if (!need(i, "--init-yaw-offset")) return false;
+      o.init_yaw_offset_deg = std::stod(argv[++i]);
+    } else if (a == "--lag") {
+      if (!need(i, "--lag")) return false;
+      o.lag = std::stod(argv[++i]);
+    } else if (a == "--output-stride") {
+      if (!need(i, "--output-stride")) return false;
+      o.output_stride = std::max(1, std::stoi(argv[++i]));
     } else if (a == "--init-attitude") {
       if (!need(i, "--init-attitude")) return false;
       std::string v = argv[++i];
@@ -822,6 +839,8 @@ void run_estimation(
   gtsam::Rot3 R0 = (opts.init_attitude_static && d.have_R_static)
                        ? d.R_static
                        : gtsam::Rot3::Identity();
+  // Experiment: initial yaw error (rotation about the NED down axis).
+  R0 = gtsam::Rot3::Yaw(deg2rad(opts.init_yaw_offset_deg)) * R0;
   gtsam::Point3 p0 = gtsam::Point3::Zero();
   gtsam::Vector3 v0 = gtsam::Vector3::Zero();
   gtsam::Pose3 pose0(R0, p0);
@@ -864,8 +883,7 @@ void run_estimation(
   isam_params.relinearizeSkip = 1;
   isam_params.relinearizeThreshold = 0.001;
   isam_params.findUnusedFactorSlots = true;
-  const double smoother_lag = 5.0;
-  gtsam::IncrementalFixedLagSmoother smoother(smoother_lag, isam_params);
+  gtsam::IncrementalFixedLagSmoother smoother(opts.lag, isam_params);
 
   gtsam::NonlinearFactorGraph graph;
   gtsam::Values values;
@@ -1217,7 +1235,7 @@ void run_estimation(
       << "sig3_gb_x,sig3_gb_y,sig3_gb_z\n";
 
   const size_t n_rows = std::min(est_p.size(), static_cast<size_t>(N));
-  for (size_t i = 0; i < n_rows; ++i) {
+  for (size_t i = 0; i < n_rows; i += opts.output_stride) {
     const auto& ep = est_p[i];
     const auto& ev = est_v[i];
     const auto rpy = Eigen::Vector3d(est_R[i].roll(), est_R[i].pitch(),
