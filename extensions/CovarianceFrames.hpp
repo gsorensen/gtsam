@@ -28,20 +28,30 @@ inline Eigen::Matrix3d eulerFromBodyJacobian(double roll, double pitch) {
   return T;
 }
 
-/// 1-sigma in NED of a body-frame position or velocity covariance:
-/// sqrt(diag(R * P_body * R^T)).
-inline Eigen::Vector3d sigmaNed(const gtsam::Rot3& R,
-                                const Eigen::Matrix3d& P_body) {
+/// Body-frame position or velocity covariance in NED: R * P_body * R^T.
+inline Eigen::Matrix3d covNed(const gtsam::Rot3& R,
+                              const Eigen::Matrix3d& P_body) {
   const Eigen::Matrix3d Rm = R.matrix();
-  return (Rm * P_body * Rm.transpose()).diagonal().cwiseSqrt();
+  return Rm * P_body * Rm.transpose();
 }
 
-/// 1-sigma in ZYX Euler angles of a body-frame attitude covariance:
-/// sqrt(diag(T * P_body * T^T)).
+/// Body-frame attitude covariance in ZYX Euler angles: T * P_body * T^T.
+inline Eigen::Matrix3d covEuler(const gtsam::Rot3& R,
+                                const Eigen::Matrix3d& P_body) {
+  const Eigen::Matrix3d T = eulerFromBodyJacobian(R.roll(), R.pitch());
+  return T * P_body * T.transpose();
+}
+
+/// 1-sigma in NED of a body-frame position or velocity covariance.
+inline Eigen::Vector3d sigmaNed(const gtsam::Rot3& R,
+                                const Eigen::Matrix3d& P_body) {
+  return covNed(R, P_body).diagonal().cwiseSqrt();
+}
+
+/// 1-sigma in ZYX Euler angles of a body-frame attitude covariance.
 inline Eigen::Vector3d sigmaEuler(const gtsam::Rot3& R,
                                   const Eigen::Matrix3d& P_body) {
-  const Eigen::Matrix3d T = eulerFromBodyJacobian(R.roll(), R.pitch());
-  return (T * P_body * T.transpose()).diagonal().cwiseSqrt();
+  return covEuler(R, P_body).diagonal().cwiseSqrt();
 }
 
 }  // namespace parnav

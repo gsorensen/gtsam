@@ -44,6 +44,7 @@
 #include <fstream>
 #include <iostream>
 #include <optional>
+#include <random>
 #include <sstream>
 #include <string>
 #include <type_traits>
@@ -72,15 +73,16 @@ constexpr double tau_acc = 300;
 constexpr double tau_gyro = 300;
 
 /// Smoother lag [s]
-constexpr double smoother_lag = 10.0;
+constexpr double default_smoother_lag = 10.0;
 
 /// Aiding scheme
 enum class Aiding { GNSS, None };
 
 /// IMU grade (same values as run_longrange_simulation.m)
-enum class ImuGrade { FOG, RLG };
+enum class ImuGrade { FOG, RLG, MEMS };
 
 /// RTK position noise (1 sigma) [m], same as sigma_rtk in the generator.
+/// Default of --gnss-sigma.
 constexpr double sigma_rtk_h = 0.02;
 constexpr double sigma_rtk_v = 0.04;
 
@@ -92,7 +94,7 @@ const std::string default_output_dir =
     "/Users/ghms/ws/ntnu/parnav_ins_simulator/results/";
 
 inline const char* grade_name(ImuGrade g) {
-  return g == ImuGrade::FOG ? "fog" : "rlg";
+  return g == ImuGrade::FOG ? "fog" : g == ImuGrade::RLG ? "rlg" : "mems";
 }
 
 /// Case tag <grade>_<nom|obs>, used in the input and output file names.
@@ -149,6 +151,15 @@ struct Options {
   // each aiding step, also in an outage; single = no keyframe in an outage,
   // one long IMU factor over the outage (output = preintegrated prediction).
   bool single_outage_factor = false;
+  // --init-att-sigma r,p,y [deg]: draw the initial errors from the prior.
+  // The start attitude is R_true * Exp(delta), delta ~ N(0, diag(sigma^2)),
+  // and the start position/velocity get N(0, A_pos^2/A_vel^2) errors (CSV
+  // sigmas); seed from --run. The prior uses the same sigmas. Off by default.
+  gtsam::Vector3 init_att_sigma_deg = gtsam::Vector3::Zero();
+  double gnss_sigma_h = sigma_rtk_h, gnss_sigma_v = sigma_rtk_v;  // --gnss-sigma
+  std::string tag;        // --tag: replaces <grade>_<nom|obs> in output names
+  bool full_cov = false;  // --full-cov: append the full 3x3 covariances
+  double smoother_lag = default_smoother_lag;  // --lag [s]
 };
 
 // ============================================================================
@@ -306,11 +317,16 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
     vrw = 30e-6 * g0 * 60.0;              // 30 ug/sqrt(Hz) -> m/s/sqrt(h)
     bias_instability_acc = 0.100;         // milli g
     bias_instability_ars = 0.05;          // deg per hour
-  } else {                                // HG9900 class
+  } else if (opts.imu_grade == ImuGrade::RLG) {  // HG9900 class
     arw = 0.0021;
     vrw = 0.0025 * 0.3048;                // ft/s/sqrt(h) -> m/s/sqrt(h)
     bias_instability_acc = 0.025;
     bias_instability_ars = 0.0021;
+  } else {  // tactical MEMS, STIM300 class (run_mems_short_simulation.m)
+    arw = 0.15;
+    vrw = 0.07;
+    bias_instability_acc = 0.05;
+    bias_instability_ars = 0.5;
   }
   // Correlation times: reuse the single source of truth (tau_acc/tau_gyro) so
   // the GM prior (mean-reversion) and the driving PSD below share one tau.
@@ -378,6 +394,21 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
     v0 = sd.init_vel();
   }
   gtsam::Rot3 R0 = gtsam::Rot3::Quaternion(q0(0), q0(1), q0(2), q0(3));
+  // Prior attitude sigmas (body frame); with --init-att-sigma, the initial
+  // errors are drawn from the prior.
+  gtsam::Vector3 att_sigma(sd.A_att(), sd.A_att(), sd.A_att());
+  if (opts.init_att_sigma_deg.norm() > 0.0) {
+    att_sigma = opts.init_att_sigma_deg * deg2rad(1.0);
+    std::mt19937 gen(1000 + opts.run);
+    std::normal_distribution<double> nd;
+    const gtsam::Vector3 delta(att_sigma(0) * nd(gen), att_sigma(1) * nd(gen),
+                               att_sigma(2) * nd(gen));
+    R0 = R0 * gtsam::Rot3::Expmap(delta);
+    p0 += sd.A_pos() * gtsam::Vector3(nd(gen), nd(gen), nd(gen));
+    v0 += sd.A_vel() * gtsam::Vector3(nd(gen), nd(gen), nd(gen));
+    printf("Initial attitude error (body) [deg]: %.2f %.2f %.2f\n",
+           rad2deg(delta(0)), rad2deg(delta(1)), rad2deg(delta(2)));
+  }
   gtsam::Pose3 pose0(R0, p0);
 
   BIAS prior_bias;
@@ -394,7 +425,8 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
 
   // RTK noise model
   auto gnss_noise = gtsam::noiseModel::Diagonal::Sigmas(
-      (gtsam::Vector(3) << sigma_rtk_h, sigma_rtk_h, sigma_rtk_v).finished());
+      (gtsam::Vector(3) << opts.gnss_sigma_h, opts.gnss_sigma_h,
+       opts.gnss_sigma_v).finished());
 
   // --- Fixed-lag smoother setup ---
   gtsam::ISAM2Params isam_params;
@@ -406,7 +438,7 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
   // numerically borderline for un-damped incremental Cholesky); QR is robust
   // and solves it. (4.3a1 tolerated Cholesky; batch LM still does via damping.)
   isam_params.factorization = gtsam::ISAM2Params::QR;
-  gtsam::IncrementalFixedLagSmoother smoother(smoother_lag, isam_params);
+  gtsam::IncrementalFixedLagSmoother smoother(opts.smoother_lag, isam_params);
 
   // Insert priors
   gtsam::NonlinearFactorGraph graph;
@@ -416,7 +448,7 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
   if constexpr (UseSE23) {
     // 9-dim ExtendedPose3 prior: order = (theta, nu, rho)
     auto epose_noise = gtsam::noiseModel::Diagonal::Sigmas(
-        (gtsam::Vector(9) << sd.A_att(), sd.A_att(), sd.A_att(), sd.A_vel(),
+        (gtsam::Vector(9) << att_sigma(0), att_sigma(1), att_sigma(2), sd.A_vel(),
          sd.A_vel(), sd.A_vel(), sd.A_pos(), sd.A_pos(), sd.A_pos())
             .finished());
     gtsam::Se23 ext0(R0, v0, p0);
@@ -428,7 +460,7 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
     timestamps[B(0)] = 0.0;
   } else {
     auto pose_noise = gtsam::noiseModel::Diagonal::Sigmas(
-        (gtsam::Vector(6) << sd.A_att(), sd.A_att(), sd.A_att(), sd.A_pos(),
+        (gtsam::Vector(6) << att_sigma(0), att_sigma(1), att_sigma(2), sd.A_pos(),
          sd.A_pos(), sd.A_pos())
             .finished());
     auto vel_noise = gtsam::noiseModel::Isotropic::Sigma(3, sd.A_vel());
@@ -490,6 +522,14 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
   std::vector<double> result_time;
   // 1 if a GPS factor was added at the logged keyframe, 0 in an outage.
   std::vector<int> gnss_used;
+  // --full-cov: upper triangles of the attitude (Euler), velocity and
+  // position (NED) covariances: [rr rp ry pp py yy] for each block.
+  std::vector<Eigen::Matrix<double, 18, 1>> full_cov;
+  auto upper = [](const Eigen::Matrix3d& C) {
+    Eigen::Matrix<double, 6, 1> u;
+    u << C(0, 0), C(0, 1), C(0, 2), C(1, 1), C(1, 2), C(2, 2);
+    return u;
+  };
   est_pos.push_back(p0);
   est_vel.push_back(v0);
   est_att.push_back(R0);
@@ -605,6 +645,14 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
         for (int k = 0; k < 6; ++k)
           sig3(9 + k) = 3.0 * std::sqrt(cov(9 + k, 9 + k));
         three_sigma.push_back(sig3);
+        {
+          const int vb = UseSE23 ? 3 : 6, pb = UseSE23 ? 6 : 3;
+          Eigen::Matrix<double, 18, 1> fc;
+          fc << upper(parnav::covEuler(R_est, cov.block<3, 3>(0, 0))),
+              upper(parnav::covNed(R_est, cov.block<3, 3>(vb, vb))),
+              upper(parnav::covNed(R_est, cov.block<3, 3>(pb, pb)));
+          full_cov.push_back(fc);
+        }
 
         if (correction_count % 100 == 0) {
           printf(
@@ -823,6 +871,22 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
           sig3(9 + k) = 3.0 * std::sqrt(b_cov(k, k));  // IMU axes
       }
       three_sigma.push_back(sig3);
+      {
+        Eigen::Matrix<double, 18, 1> fc = Eigen::Matrix<double, 18, 1>::Zero();
+        if (cov_ok) {
+          Eigen::Matrix3d Cv;
+          if constexpr (UseSE23)
+            Cv = parnav::covNed(R_est, x_cov.block<3, 3>(3, 3));
+          else
+            Cv = v_cov.block<3, 3>(0, 0);  // NED already
+          fc << upper(parnav::covEuler(R_est, x_cov.block<3, 3>(0, 0))),
+              upper(Cv),
+              upper(parnav::covNed(R_est,
+                                   x_cov.block<3, 3>(UseSE23 ? 6 : 3,
+                                                     UseSE23 ? 6 : 3)));
+        }
+        full_cov.push_back(fc);
+      }
 
       if (correction_count % 100 == 0) {
         printf("Step %llu/%llu | Pos: %.4f m | Vel: %.4f m/s | Att: %.4f deg\n",
@@ -843,7 +907,8 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
       std::is_same_v<BIAS, gtsam::imuBias::GaussMarkovBias> ? "gm" : "cb";
   std::string se23_tag = UseSE23 ? "_se23" : "";
   std::string output_file =
-      opts.output_dir + "longrange_" + case_tag(opts.imu_grade, opts.observable) +
+      opts.output_dir + "longrange_" +
+      (opts.tag.empty() ? case_tag(opts.imu_grade, opts.observable) : opts.tag) +
       "_" + bias_tag + se23_tag + opts.output_suffix + ".csv";
   std::ofstream out(output_file);
   if (!out) {
@@ -861,7 +926,13 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
       << "sig3_pos_n,sig3_pos_e,sig3_pos_d,"
       << "sig3_vel_n,sig3_vel_e,sig3_vel_d,"
       << "sig3_ab_x,sig3_ab_y,sig3_ab_z,"
-      << "sig3_gb_x,sig3_gb_y,sig3_gb_z,gnss\n";
+      << "sig3_gb_x,sig3_gb_y,sig3_gb_z,gnss";
+  if (opts.full_cov) {
+    for (const char* b : {"att", "vel", "pos"})
+      for (const char* c : {"00", "01", "02", "11", "12", "22"})
+        out << ",cov_" << b << "_" << c;
+  }
+  out << "\n";
 
   size_t n_results = std::min(est_pos.size(), pos_err.size());
   for (size_t i = 0; i < n_results; ++i) {
@@ -888,7 +959,7 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
              "%.6e,%.6e,%.6e,"
              "%.6e,%.6e,%.6e,"
              "%.6e,%.6e,%.6e,"
-             "%.6e,%.6e,%.6e,%d\n",
+             "%.6e,%.6e,%.6e,%d",
              ts, ep.x(), ep.y(), ep.z(), ev.x(), ev.y(), ev.z(), ea.roll(),
              ea.pitch(), ea.yaw(), pe.x(), pe.y(), pe.z(), ve.x(), ve.y(),
              ve.z(), ae.x(), ae.y(), ae.z(), abe.x(), abe.y(), abe.z(), gbe.x(),
@@ -896,6 +967,13 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
              s3(7), s3(8), s3(9), s3(10), s3(11), s3(12), s3(13), s3(14),
              i < gnss_used.size() ? gnss_used[i] : 0);
     out << buf;
+    if (opts.full_cov) {
+      for (int k = 0; k < 18; ++k) {
+        snprintf(buf, sizeof(buf), ",%.6e", i < full_cov.size() ? full_cov[i](k) : 0.0);
+        out << buf;
+      }
+    }
+    out << "\n";
   }
 
   printf("Saved results to %s\n", output_file.c_str());
@@ -929,6 +1007,13 @@ void print_usage(const char* prog) {
       << "                           changes before each outage (*_obs files;\n"
       << "                           nominal = *_nom files)\n"
       << "  --aiding {gnss|none}     aiding scheme (default: gnss)\n"
+      << "  --lag <s>                smoother lag (default 10)\n"
+      << "  --init-att-sigma r,p,y   draw initial attitude errors with these\n"
+      << "                           sigmas [deg] (and pos/vel from the CSV)\n"
+      << "  --gnss-sigma h,v         GNSS position sigma [m] (default 0.02,0.04)\n"
+      << "  --imu mems               tactical MEMS (STIM300 class)\n"
+      << "  --tag <str>              output name tag (default <grade>_<nom|obs>)\n"
+      << "  --full-cov               append full 3x3 att/vel/pos covariances\n"
       << "  --outage-factor {keyframes|single}  keyframes = a keyframe with an\n"
       << "                           IMU factor each second, also in an outage\n"
       << "                           (default); single = one long IMU factor\n"
@@ -1051,6 +1136,29 @@ bool parse_args(int argc, char** argv, Options& opts) {
                   << " (expected nominal|observable)\n";
         return false;
       }
+    } else if (a == "--lag") {
+      if (!need_value(i, a)) return false;
+      opts.smoother_lag = std::stod(argv[++i]);
+    } else if (a == "--init-att-sigma") {
+      if (!need_value(i, a)) return false;
+      if (std::sscanf(argv[++i], "%lf,%lf,%lf", &opts.init_att_sigma_deg(0),
+                      &opts.init_att_sigma_deg(1),
+                      &opts.init_att_sigma_deg(2)) != 3) {
+        std::cerr << "--init-att-sigma expects r,p,y [deg]\n";
+        return false;
+      }
+    } else if (a == "--gnss-sigma") {
+      if (!need_value(i, a)) return false;
+      if (std::sscanf(argv[++i], "%lf,%lf", &opts.gnss_sigma_h,
+                      &opts.gnss_sigma_v) != 2) {
+        std::cerr << "--gnss-sigma expects h,v [m]\n";
+        return false;
+      }
+    } else if (a == "--tag") {
+      if (!need_value(i, a)) return false;
+      opts.tag = argv[++i];
+    } else if (a == "--full-cov") {
+      opts.full_cov = true;
     } else if (a == "--outage-factor") {
       if (!need_value(i, a)) return false;
       std::string v = argv[++i];
@@ -1070,8 +1178,10 @@ bool parse_args(int argc, char** argv, Options& opts) {
         opts.imu_grade = ImuGrade::FOG;
       else if (v == "rlg")
         opts.imu_grade = ImuGrade::RLG;
+      else if (v == "mems")
+        opts.imu_grade = ImuGrade::MEMS;
       else {
-        std::cerr << "Unknown --imu value: " << v << " (expected fog|rlg)\n";
+        std::cerr << "Unknown --imu value: " << v << " (expected fog|rlg|mems)\n";
         return false;
       }
     } else if (a == "--aiding") {
