@@ -1,13 +1,15 @@
 /**
  * @file LongRangeFixedLagSmoother.cpp
- * @brief Fixed-lag smoother for the long-range INS/RTK simulation.
+ * @brief Fixed-lag smoother for the long-range INS/GNSS simulation.
  *
  * Copy of SimulationFixedLagSmoother for the data from
  * parnav_ins_simulator/ins_mekf/run_longrange_simulation.m: a 48 min flight
- * with RTK at 1 Hz and GNSS outages of 60/120/300/600 s (GNSS = NaN in the
- * CSV). A keyframe is added at each aiding step; a GPS factor only when GNSS
- * is available. The IMU grade (--imu fog|rlg) sets the noise and the GM
- * bias parameters, the same as in the generator. Templated on:
+ * with GNSS (default) or RTK at 1 Hz and outages of 60/120/300/600 s (GNSS =
+ * NaN in the CSV). A keyframe (with a GPS factor) is added only at an aiding
+ * measurement; the preintegration continues over an outage, so one IMU factor
+ * spans it. In an outage the output is the preintegrated prediction. The IMU
+ * grade (--imu fog|rlg|mems) sets the noise and the GM bias parameters, the
+ * same as in the generator. Templated on:
  *   - BIAS:      imuBias::ConstantBias | imuBias::GaussMarkovBias
  *   - UseSE23:   false -> legacy NavState-based CombinedImuFactor on
  *                         (Pose3, Vector3, BIAS)
@@ -73,7 +75,7 @@ constexpr double tau_acc = 300;
 constexpr double tau_gyro = 300;
 
 /// Smoother lag [s]
-constexpr double default_smoother_lag = 10.0;
+constexpr double default_smoother_lag = 5.0;
 
 /// Aiding scheme
 enum class Aiding { GNSS, None };
@@ -81,10 +83,12 @@ enum class Aiding { GNSS, None };
 /// IMU grade (same values as run_longrange_simulation.m)
 enum class ImuGrade { FOG, RLG, MEMS };
 
-/// RTK position noise (1 sigma) [m], same as sigma_rtk in the generator.
-/// Default of --gnss-sigma.
+/// Position noise (1 sigma) [m] of the aiding sources, the same as in the
+/// generator; defaults of --gnss-sigma for --aiding-source rtk|gnss.
 constexpr double sigma_rtk_h = 0.02;
 constexpr double sigma_rtk_v = 0.04;
+constexpr double sigma_gnss_h = 1.5;
+constexpr double sigma_gnss_v = 3.0;
 
 /// Default input/output paths (overridable via --data-dir / --input /
 /// --output-dir)
@@ -97,21 +101,23 @@ inline const char* grade_name(ImuGrade g) {
   return g == ImuGrade::FOG ? "fog" : g == ImuGrade::RLG ? "rlg" : "mems";
 }
 
-/// Case tag <grade>_<nom|obs>, used in the input and output file names.
-inline std::string case_tag(ImuGrade grade, bool observable) {
-  return std::string(grade_name(grade)) + (observable ? "_obs" : "_nom");
+/// Case tag <grade>_<nom|obs>[_gnss], used in the input and output file
+/// names (no suffix for RTK, the original data sets).
+inline std::string case_tag(ImuGrade grade, bool observable, bool rtk) {
+  return std::string(grade_name(grade)) + (observable ? "_obs" : "_nom") +
+         (rtk ? "" : "_gnss");
 }
 
 /// Build the long-range input CSV name. Mirrors run_longrange_simulation.m:
-/// longrange_<grade>_<nom|obs>_<run>_100Hz[_noisy][_biased]_aided_at_<hz>Hz_cpp.csv
+/// longrange_<grade>_<nom|obs>[_gnss]_<run>_100Hz[_noisy][_biased]_aided_at_<hz>Hz_cpp.csv
 /// (obs = manoeuvre_mode 'observable').
 inline std::string build_input_file(const std::string& data_dir,
-                                    ImuGrade grade, bool observable,
+                                    ImuGrade grade, bool observable, bool rtk,
                                     bool with_noise, bool with_bias,
                                     int aiding_hz, int run) {
   char run_str[8];
   snprintf(run_str, sizeof(run_str), "%02d", run);
-  std::string f = data_dir + "longrange_" + case_tag(grade, observable) +
+  std::string f = data_dir + "longrange_" + case_tag(grade, observable, rtk) +
                   "_" + run_str + "_100Hz";
   if (with_noise) f += "_noisy";
   if (with_bias) f += "_biased";
@@ -147,16 +153,13 @@ struct Options {
   // (default, matches SE_2(3); DR reconstructs to 0 on *_exact), true = GTSAM's
   // native NavState::update (global-acc). Ignored for --preint se23.
   bool legacy_use_gtsam_increment = false;
-  // --outage-factor: keyframes (default) = a keyframe with an IMU factor at
-  // each aiding step, also in an outage; single = no keyframe in an outage,
-  // one long IMU factor over the outage (output = preintegrated prediction).
-  bool single_outage_factor = false;
+  bool rtk = false;  // --aiding-source rtk|gnss (default gnss)
   // --init-att-sigma r,p,y [deg]: draw the initial errors from the prior.
   // The start attitude is R_true * Exp(delta), delta ~ N(0, diag(sigma^2)),
   // and the start position/velocity get N(0, A_pos^2/A_vel^2) errors (CSV
   // sigmas); seed from --run. The prior uses the same sigmas. Off by default.
   gtsam::Vector3 init_att_sigma_deg = gtsam::Vector3::Zero();
-  double gnss_sigma_h = sigma_rtk_h, gnss_sigma_v = sigma_rtk_v;  // --gnss-sigma
+  double gnss_sigma_h = -1.0, gnss_sigma_v = -1.0;  // --gnss-sigma; <0: default
   std::string tag;        // --tag: replaces <grade>_<nom|obs> in output names
   bool full_cov = false;  // --full-cov: append the full 3x3 covariances
   double smoother_lag = default_smoother_lag;  // --lag [s]
@@ -670,10 +673,10 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
                              gnss_pos(2, idx));
       const bool gnss_ok = gps_meas.allFinite();
 
-      // --outage-factor single: no keyframe in an outage. The preintegration
-      // continues from the last keyframe prev_key; the output is its
-      // prediction. --outage-factor keyframes: a keyframe at each step.
-      const bool skip_keyframe = opts.single_outage_factor && !gnss_ok;
+      // Preintegration only between aiding measurements: no keyframe in an
+      // outage. The preintegration continues from the last keyframe
+      // prev_key; the output is its prediction.
+      const bool skip_keyframe = !gnss_ok;
 
       // Bias predicted from the last keyframe: decays as exp(-T/tau) for GM,
       // constant for CB (same model as the bias residual of the IMU factor).
@@ -755,11 +758,9 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
         timestamps.clear();
 
         // IMU factor from the last keyframe (one long factor after an
-        // outage in single mode) and the predicted initial values.
+        // outage) and the predicted initial values.
         graph.add(make_imu_factor(correction_count));
-        insert_prediction(values, correction_count,
-                          opts.single_outage_factor ? predict_bias()
-                                                    : prev_bias_estimate);
+        insert_prediction(values, correction_count, predict_bias());
         timestamps[X(correction_count)] = timestamp;
         if constexpr (!UseSE23) timestamps[V(correction_count)] = timestamp;
         timestamps[B(correction_count)] = timestamp;
@@ -908,7 +909,8 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
   std::string se23_tag = UseSE23 ? "_se23" : "";
   std::string output_file =
       opts.output_dir + "longrange_" +
-      (opts.tag.empty() ? case_tag(opts.imu_grade, opts.observable) : opts.tag) +
+      (opts.tag.empty() ? case_tag(opts.imu_grade, opts.observable, opts.rtk)
+                        : opts.tag) +
       "_" + bias_tag + se23_tag + opts.output_suffix + ".csv";
   std::ofstream out(output_file);
   if (!out) {
@@ -1010,14 +1012,13 @@ void print_usage(const char* prog) {
       << "  --lag <s>                smoother lag (default 10)\n"
       << "  --init-att-sigma r,p,y   draw initial attitude errors with these\n"
       << "                           sigmas [deg] (and pos/vel from the CSV)\n"
-      << "  --gnss-sigma h,v         GNSS position sigma [m] (default 0.02,0.04)\n"
+      << "  --aiding-source {gnss|rtk}  aiding data set and default sigma:\n"
+      << "                           gnss 1.5/3 m (default, *_gnss files),\n"
+      << "                           rtk 0.02/0.04 m (original files)\n"
+      << "  --gnss-sigma h,v         override the aiding position sigma [m]\n"
       << "  --imu mems               tactical MEMS (STIM300 class)\n"
       << "  --tag <str>              output name tag (default <grade>_<nom|obs>)\n"
       << "  --full-cov               append full 3x3 att/vel/pos covariances\n"
-      << "  --outage-factor {keyframes|single}  keyframes = a keyframe with an\n"
-      << "                           IMU factor each second, also in an outage\n"
-      << "                           (default); single = one long IMU factor\n"
-      << "                           over each outage\n"
       << "                           none = IMU-only; auto-enables init\n"
       << "                                  from ground truth\n"
       << "  --covmethod {brossard|ours|vanloan}  se23 process-noise method\n"
@@ -1159,16 +1160,16 @@ bool parse_args(int argc, char** argv, Options& opts) {
       opts.tag = argv[++i];
     } else if (a == "--full-cov") {
       opts.full_cov = true;
-    } else if (a == "--outage-factor") {
+    } else if (a == "--aiding-source") {
       if (!need_value(i, a)) return false;
       std::string v = argv[++i];
-      if (v == "keyframes")
-        opts.single_outage_factor = false;
-      else if (v == "single")
-        opts.single_outage_factor = true;
+      if (v == "gnss")
+        opts.rtk = false;
+      else if (v == "rtk")
+        opts.rtk = true;
       else {
-        std::cerr << "Unknown --outage-factor value: " << v
-                  << " (expected keyframes|single)\n";
+        std::cerr << "Unknown --aiding-source value: " << v
+                  << " (expected gnss|rtk)\n";
         return false;
       }
     } else if (a == "--imu") {
@@ -1250,8 +1251,12 @@ int main(int argc, char* argv[]) {
   if (opts.input_file.empty()) {
     opts.input_file =
         build_input_file(opts.data_dir, opts.imu_grade, opts.observable,
-                         opts.with_noise, opts.with_bias, opts.aiding_hz,
-                         opts.run);
+                         opts.rtk, opts.with_noise, opts.with_bias,
+                         opts.aiding_hz, opts.run);
+  }
+  if (opts.gnss_sigma_h < 0.0) {  // default sigma of the aiding source
+    opts.gnss_sigma_h = opts.rtk ? sigma_rtk_h : sigma_gnss_h;
+    opts.gnss_sigma_v = opts.rtk ? sigma_rtk_v : sigma_gnss_v;
   }
 
   // No-aiding runs default to initialising at ground truth so the plot shows
