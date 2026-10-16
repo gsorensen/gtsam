@@ -96,14 +96,16 @@ def write_latex(rows, out_dir, tag):
 
     os.makedirs(out_dir, exist_ok=True)
     note = "% Requires \\usepackage{booktabs} and \\usepackage{xcolor}.\n"
-    case = ", ".join(CASE_TEXT.get(p, p) for p in tag.split("_"))
+    parts = tag.split("_")
+    aid = "GNSS" if "gnss" in parts else "RTK"  # aiding source of the case
+    case = ", ".join(CASE_TEXT.get(p, p) for p in parts if p != "gnss")
     pre = f"longrange_{tag}"
     for name, sel, what in (
             ("all", lambda d: d, "full flight"),
             ("outage", lambda d: d[d["gnss"] == 0], "GNSS outages only")):
         tex = p3.latex_full_table(datasets(sel), "group", n_runs)
         tex = tex.replace("Estimation RMSE and relative improvement (group).",
-                          f"Long-range RTK flight ({case}), {what}: "
+                          f"Long-range {aid} flight ({case}), {what}: "
                           "estimation RMSE and relative improvement.")
         tex = tex.replace("tab:rmse_group", f"tab:{pre}_rmse_{name}")
         with open(os.path.join(out_dir, f"{pre}_rmse_{name}.tex"), "w") as fh:
@@ -123,7 +125,7 @@ def write_latex(rows, out_dir, tag):
     banner = [rf" & \multicolumn{{{n_out}}}{{c}}{{Outage length}} \\",
               rf"\cmidrule(lr){{2-{1 + n_out}}}"]
     tex = p3._latex_table(
-        f"Long-range RTK flight ({case}): position error [m] at the end of "
+        f"Long-range {aid} flight ({case}): position error [m] at the end of "
         "each GNSS outage." + p3._mc_note(n_runs),
         f"tab:{pre}_pos_end", "l" + "c" * n_out, header, body,
         banner=banner)
