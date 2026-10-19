@@ -15,6 +15,7 @@
 #                   [--base-path DIR]
 #                   [--output-dir DIR] [--rmse group|axis|all|none]
 #                   [--robust none|gm|tukey] [--fig-dir DIR] [--latex-dir DIR]
+#                   [--reference dune|rtk] [--analysis-only]
 #                   [-- <extra binary args...>]
 #
 # --method selects the SE_2(3) preset for the two se23 runs (the legacy runs
@@ -31,9 +32,17 @@
 # Each run's stdout/stderr is also logged to
 #   <output-dir>/logs/bledar_<aiding>_<bias>[_se23].log
 #
-# Position error/RMSE is against the RTK truth (interpolated); velocity and
-# attitude have no truth (those rows are zero). Figures go to
-# <fig-dir>/bledar_<aiding>, tables to <latex-dir>/bledar_<aiding>.
+# --reference selects the error reference of the figures (full flight):
+#   dune = DUNE autopilot estimate (default; plot_bledar_ml): position,
+#          velocity and attitude, independent of the aiding
+#   rtk  = RTK position (plot_3sigma_ml); velocity and attitude rows are zero
+# --analysis-only skips the four run_bledar runs and makes the tables and
+#   figures from the CSVs that already exist in the output dir.
+#
+# The tables (plot_3sigma.py) give the position RMSE against RTK (interpolated).
+# With --aiding pars, bledar_pars_table.py also writes
+# bledar_pars_rmse_table.tex: the position RMSE against RTK after the handover.
+# Figures go to <fig-dir>/bledar_<aiding>, tables to <latex-dir>/bledar_<aiding>.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -52,6 +61,8 @@ RMSE="group"
 ROBUST=""
 FIG_DIR=""
 LATEX_DIR=""
+REFERENCE="dune"       # figure error reference: dune | rtk
+ANALYSIS_ONLY=0        # 1: use the existing CSVs, do not run the estimator
 EXTRA=()
 
 while [[ $# -gt 0 ]]; do
@@ -65,6 +76,8 @@ while [[ $# -gt 0 ]]; do
     --robust)     ROBUST="$2"; shift 2 ;;
     --fig-dir)    FIG_DIR="$2"; shift 2 ;;
     --latex-dir)  LATEX_DIR="$2"; shift 2 ;;
+    --reference)  REFERENCE="$2"; shift 2 ;;
+    --analysis-only) ANALYSIS_ONLY=1; shift ;;
     --)           shift; EXTRA=("$@"); break ;;
     -h|--help)    grep '^#' "$0" | grep -v '^#!' | cut -c3-; exit 0 ;;
     *)            echo "Unknown argument: $1" >&2; exit 1 ;;
@@ -73,6 +86,9 @@ done
 
 case "$AIDING" in gnss|pars|uwb) ;; *)
   echo "Invalid --aiding: $AIDING (expected gnss|pars|uwb)" >&2; exit 1 ;;
+esac
+case "$REFERENCE" in dune|rtk) ;; *)
+  echo "Invalid --reference: $REFERENCE (expected dune|rtk)" >&2; exit 1 ;;
 esac
 
 if [[ ! -x "$BIN" ]]; then
@@ -115,10 +131,18 @@ run() {
     "${BIN_ARGS[@]}" ${EXTRA[@]+"${EXTRA[@]}"} 2>&1 | tee "$log"
 }
 
-run se3  cb
-run se3  gm
-run se23 cb
-run se23 gm
+RES_DIR="${OUTPUT_DIR:-/Users/ghms/ws/ntnu/parnav_ins_simulator/results}"
+if [[ "$ANALYSIS_ONLY" = 1 ]]; then
+  for f in bledar_cb bledar_gm bledar_cb_se23 bledar_gm_se23; do
+    [[ -f "$RES_DIR/$f.csv" ]] || { echo "Missing $RES_DIR/$f.csv (needed by --analysis-only)" >&2; exit 1; }
+  done
+  echo "Analysis only: using the existing CSVs in $RES_DIR"
+else
+  run se3  cb
+  run se3  gm
+  run se23 cb
+  run se23 gm
+fi
 
 echo
 echo "=== Plotting bledar_$AIDING ==="
@@ -134,10 +158,26 @@ PLOT_ARGS=(--rmse "$RMSE" --result-prefix bledar_ --scenario "bledar_$AIDING" --
 python "$PLOTTER" "${PLOT_ARGS[@]}"
 # Figures with MATLAB (programs/scripts/matlab), in the same folder that
 # plot_3sigma.py used: <fig-dir or its default>/<scenario>.
+# PARS: position RMSE against RTK after the handover (--switch-time, default
+# 400 s), in the same table folder.
+if [[ "$AIDING" = pars ]]; then
+  SWITCH_TIME=400
+  for ((i = 0; i < ${#EXTRA[@]}; i++)); do
+    [[ "${EXTRA[$i]}" = --switch-time ]] && SWITCH_TIME="${EXTRA[$((i + 1))]}"
+  done
+  TAB_OUT="${LATEX_DIR:-$(python -c "import os, sys; sys.path.insert(0, '$REPO/visualisations'); import plot_3sigma as p; print(os.path.expanduser(p.TABLE_DIR))")}/bledar_$AIDING"
+  mkdir -p "$TAB_OUT"
+  python "$REPO/programs/scripts/bledar_pars_table.py" "$RES_DIR" \
+    "$TAB_OUT/bledar_pars_rmse_table.tex" "$SWITCH_TIME"
+fi
 MATLAB="${MATLAB:-/Applications/MATLAB_R2025b.app/bin/matlab}"
 FIG_OUT="${FIG_DIR:-$(python -c "import os, sys; sys.path.insert(0, '$REPO/visualisations'); import plot_3sigma as p; print(os.path.expanduser(p.FIG_DIR))")}/bledar_$AIDING"
-RES_DIR="${OUTPUT_DIR:-/Users/ghms/ws/ntnu/parnav_ins_simulator/results}"
 mkdir -p "$FIG_OUT"
-"$MATLAB" -batch "addpath('$REPO/programs/scripts/matlab'); plot_3sigma_ml('$RES_DIR', 'bledar_', '$FIG_OUT', 1)" 2>&1 \
+if [[ "$REFERENCE" = dune ]]; then
+  ML_CALL="plot_bledar_ml('$RES_DIR', '$FIG_OUT', 'bledar_$AIDING')"
+else
+  ML_CALL="plot_3sigma_ml('$RES_DIR', 'bledar_', '$FIG_OUT', 1)"
+fi
+"$MATLAB" -batch "addpath('$REPO/programs/scripts/matlab'); $ML_CALL" 2>&1 \
   | { grep -v "Directory access\|Vectorized\|unexpected results\|performance\|matlab:warning\|MATLAB:print\|message again" || true; }
 
