@@ -40,8 +40,12 @@
 #   figures from the CSVs that already exist in the output dir.
 #
 # The tables (plot_3sigma.py) give the position RMSE against RTK (interpolated).
-# With --aiding pars, bledar_pars_table.py also writes
-# bledar_pars_rmse_table.tex: the position RMSE against RTK after the handover.
+# Extra table, following --reference:
+#   dune (gnss, pars): bledar_<aiding>_rmse_dune_table.tex, RMSE of position,
+#        velocity and attitude against DUNE (gnss: full flight; pars: after
+#        the handover)
+#   rtk  (pars): bledar_pars_rmse_table.tex, position RMSE against RTK after
+#        the handover
 # Figures go to <fig-dir>/bledar_<aiding>, tables to <latex-dir>/bledar_<aiding>.
 set -euo pipefail
 
@@ -158,23 +162,32 @@ PLOT_ARGS=(--rmse "$RMSE" --result-prefix bledar_ --scenario "bledar_$AIDING" --
 python "$PLOTTER" "${PLOT_ARGS[@]}"
 # Figures with MATLAB (programs/scripts/matlab), in the same folder that
 # plot_3sigma.py used: <fig-dir or its default>/<scenario>.
-# PARS: position RMSE against RTK after the handover (--switch-time, default
-# 400 s), in the same table folder.
-if [[ "$AIDING" = pars ]]; then
-  SWITCH_TIME=400
-  for ((i = 0; i < ${#EXTRA[@]}; i++)); do
-    [[ "${EXTRA[$i]}" = --switch-time ]] && SWITCH_TIME="${EXTRA[$((i + 1))]}"
-  done
-  TAB_OUT="${LATEX_DIR:-$(python -c "import os, sys; sys.path.insert(0, '$REPO/visualisations'); import plot_3sigma as p; print(os.path.expanduser(p.TABLE_DIR))")}/bledar_$AIDING"
-  mkdir -p "$TAB_OUT"
+# Tables in addition to plot_3sigma.py, in the same table folder:
+#   --reference dune, gnss: RMSE against DUNE, full flight (from 10 s)
+#   --reference dune, pars: RMSE against DUNE after the handover
+#   --reference rtk,  pars: position RMSE against RTK after the handover
+# (--switch-time, default 400 s; position, velocity and attitude against DUNE)
+SWITCH_TIME=400
+for ((i = 0; i < ${#EXTRA[@]}; i++)); do
+  [[ "${EXTRA[$i]}" = --switch-time ]] && SWITCH_TIME="${EXTRA[$((i + 1))]}"
+done
+TAB_OUT="${LATEX_DIR:-$(python -c "import os, sys; sys.path.insert(0, '$REPO/visualisations'); import plot_3sigma as p; print(os.path.expanduser(p.TABLE_DIR))")}/bledar_$AIDING"
+mkdir -p "$TAB_OUT"
+if [[ "$AIDING" = pars && "$REFERENCE" = rtk ]]; then
   python "$REPO/programs/scripts/bledar_pars_table.py" "$RES_DIR" \
     "$TAB_OUT/bledar_pars_rmse_table.tex" "$SWITCH_TIME"
 fi
 MATLAB="${MATLAB:-/Applications/MATLAB_R2025b.app/bin/matlab}"
 FIG_OUT="${FIG_DIR:-$(python -c "import os, sys; sys.path.insert(0, '$REPO/visualisations'); import plot_3sigma as p; print(os.path.expanduser(p.FIG_DIR))")}/bledar_$AIDING"
 mkdir -p "$FIG_OUT"
+DUNE_TAB="'$TAB_OUT/bledar_${AIDING}_rmse_dune_table.tex'"
+case "$AIDING" in
+  gnss) DUNE_TAB_ARGS=", [], [], $DUNE_TAB, 10, 'with GNSS aiding'" ;;
+  pars) DUNE_TAB_ARGS=", [], [], $DUNE_TAB, $SWITCH_TIME, 'with PARS aiding after the handover from GNSS at ${SWITCH_TIME}\,s'" ;;
+  *)    DUNE_TAB_ARGS="" ;;
+esac
 if [[ "$REFERENCE" = dune ]]; then
-  ML_CALL="plot_bledar_ml('$RES_DIR', '$FIG_OUT', 'bledar_$AIDING')"
+  ML_CALL="plot_bledar_ml('$RES_DIR', '$FIG_OUT', 'bledar_$AIDING', []$DUNE_TAB_ARGS)"
 else
   ML_CALL="plot_3sigma_ml('$RES_DIR', 'bledar_', '$FIG_OUT', 1)"
 fi
