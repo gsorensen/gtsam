@@ -123,6 +123,9 @@ struct Options {
                                     // attitude about the vertical [deg]
   int output_stride = 1;            // --output-stride: write every Nth row
   double start_time = 0.0;          // --start-time: skip the data before [s]
+  // --outage t0,len (repeatable): no aiding (GNSS or PARS/UWB) in
+  // [t0, t0 + len) [s, data time]; the IMU propagates alone.
+  std::vector<std::pair<double, double>> outages;
   bool has_init_state = false;      // --init-state pn,pe,pd,vn,ve,vd,r,p,y
   double init_state[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};  // [m, m/s, deg]
   double init_att_sigma_deg[3] = {0, 0, 0};  // --init-att-sigma; 0 = default
@@ -219,6 +222,7 @@ static void print_usage(const char* prog) {
       << "  --lag <s>                   smoother lag (default 5)\n"
       << "  --output-stride <N>         write every Nth result row (default 1)\n"
       << "  --start-time <s>            start the estimation at this time\n"
+      << "  --outage <t0>,<len>         no aiding in [t0, t0+len) s; repeatable\n"
       << "  --init-state pn,pe,pd,vn,ve,vd,roll,pitch,yaw  initial state\n"
       << "                              [m, m/s, deg] (before --init-yaw-offset)\n"
       << "  --init-att-sigma r,p,y      attitude prior sigmas [deg] (default 180)\n"
@@ -409,6 +413,14 @@ static bool parse_args(int argc, char** argv, Options& o) {
     } else if (a == "--start-time") {
       if (!need(i, "--start-time")) return false;
       o.start_time = std::stod(argv[++i]);
+    } else if (a == "--outage") {
+      if (!need(i, "--outage")) return false;
+      double t0 = 0.0, len = 0.0;
+      if (std::sscanf(argv[++i], "%lf,%lf", &t0, &len) != 2 || len <= 0.0) {
+        std::cerr << "--outage expects t0,len [s] with len > 0\n";
+        return false;
+      }
+      o.outages.emplace_back(t0, len);
     } else if (a == "--init-state") {
       if (!need(i, "--init-state")) return false;
       double* x = o.init_state;
@@ -1078,6 +1090,8 @@ void run_estimation(
         for (int u = 0; u < Data::NUM_UWB; ++u)
           if (d.uwb_idx[u][idx]) { use_uwb = true; break; }
       }
+      for (const auto& [t0, len] : opts.outages)
+        if (t_now >= t0 && t_now < t0 + len) use_gnss = use_bt = use_uwb = false;
 
       const bool has_meas = use_gnss || use_bt || use_uwb;
       if (!has_meas) {
@@ -1395,6 +1409,8 @@ int main(int argc, char** argv) {
   printf("Mode:    %s | %s | aiding=%s\n",
          opts.use_se23 ? "SE_2(3)" : "SE(3)", opts.use_gm ? "GM bias" : "CB bias",
          aiding_name);
+  for (const auto& [t0, len] : opts.outages)
+    printf("Outage:  no aiding in [%.1f, %.1f) s\n", t0, t0 + len);
 
   auto data = load_data(opts.base_path);
   if (!data) return 1;
