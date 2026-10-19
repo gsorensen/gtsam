@@ -12,7 +12,7 @@
  *                              uwb  = ranges to the fixed UWB anchors
  *   --preint {se3|se23}        (default se3)
  *   --bias   {cb|gm}           (default cb)
- *   --robust {none|gm|tukey}   (default none)
+ *   --robust {none|gm|tukey}   (default gm)
  *
  * Ground truth for the error/RMSE plots is the RTK position, linearly
  * interpolated to the estimator timesteps. Velocity/attitude/bias have no
@@ -75,7 +75,12 @@ struct Options {
   bool use_se23 = false;
   bool use_gm = false;
   Aiding aiding = Aiding::Gnss;
-  Robust robust = Robust::None;
+  // Robust kernel on the PARS and UWB factors (not GNSS). Default
+  // Geman-McClure: 24% of the CS ranges after the 400 s handover are outside
+  // 3-sigma (up to 121 m). Without a kernel each outlier gives a Down error
+  // spike and Down is only ~50% inside 3-sigma; with gm the PARS-phase
+  // position RMSE falls from 16.1 to 3.4 m and Down is 99% inside 3-sigma.
+  Robust robust = Robust::GemanMcClure;
   double switch_time = 400.0;  // pars/uwb: bootstrap with GNSS until this [s]
   // GNSS position noise sigma [m], horizontal (N, E) and vertical (D). The RTK
   // is carrier-fixed (receiver accuracy ~0.01 m), but a small sigma made the
@@ -183,7 +188,7 @@ static void print_usage(const char* prog) {
       << "                              (default 0.5,1.0)\n"
       << "  --switch-time <s>           pars/uwb: GNSS bootstrap until <s>\n"
       << "                              then switch to pars/uwb (default 400)\n"
-      << "  --robust {none|gm|tukey}    robust kernel (default none)\n"
+      << "  --robust {none|gm|tukey}    robust kernel (default gm)\n"
       << "  --covmethod {brossard|ours|vanloan}  se23 process-noise method\n"
       << "                              (default ours)\n"
       << "  --increment {simple|full}   se23 increment model (default full)\n"
