@@ -12,7 +12,8 @@
 # 48 min flight, RTK at 1 Hz, GNSS outages of 60/120/300/600 s.
 #
 # Environment:
-#   IMU      fog (default, LCI-100 class) | rlg (HG9900 class)
+#   IMU      fog (default, LCI-100 class) | rlg (HG9900 class) | mems (STIM300 class)
+#            | consumer (consumer-grade MEMS)
 #   PROFILE  nominal (default) | observable (S-turns and speed changes
 #            before each outage; manoeuvre_mode in the generator)
 #   AIDING   gnss (default, *_gnss data, GNSS sigma 1.5/3 m) | rtk (original
@@ -38,7 +39,7 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BIN="${BIN:-$REPO/_build/programs/LongRangeFixedLagSmoother}"
 MATLAB="${MATLAB:-/Applications/MATLAB_R2025b.app/bin/matlab}"
 IMU="${IMU:-fog}"
-case "$IMU" in fog|rlg) ;; *) echo "Unknown IMU: $IMU (expected fog|rlg)" >&2; exit 1 ;; esac
+case "$IMU" in fog|rlg|mems|consumer) ;; *) echo "Unknown IMU: $IMU (expected fog|rlg|mems|consumer)" >&2; exit 1 ;; esac
 PROFILE="${PROFILE:-nominal}"
 case "$PROFILE" in nominal) PTAG=nom ;; observable) PTAG=obs ;;
   *) echo "Unknown PROFILE: $PROFILE (expected nominal|observable)" >&2; exit 1 ;; esac

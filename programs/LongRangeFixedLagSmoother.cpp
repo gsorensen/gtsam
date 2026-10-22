@@ -81,7 +81,7 @@ constexpr double default_smoother_lag = 5.0;
 enum class Aiding { GNSS, None };
 
 /// IMU grade (same values as run_longrange_simulation.m)
-enum class ImuGrade { FOG, RLG, MEMS };
+enum class ImuGrade { FOG, RLG, MEMS, CONSUMER };
 
 /// Position noise (1 sigma) [m] of the aiding sources, the same as in the
 /// generator; defaults of --gnss-sigma for --aiding-source rtk|gnss.
@@ -98,7 +98,8 @@ const std::string default_output_dir =
     "/Users/ghms/ws/ntnu/parnav_ins_simulator/results/";
 
 inline const char* grade_name(ImuGrade g) {
-  return g == ImuGrade::FOG ? "fog" : g == ImuGrade::RLG ? "rlg" : "mems";
+  return g == ImuGrade::FOG ? "fog" : g == ImuGrade::RLG ? "rlg"
+       : g == ImuGrade::MEMS ? "mems" : "consumer";
 }
 
 /// Case tag <grade>_<nom|obs>[_gnss], used in the input and output file
@@ -325,6 +326,11 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
     vrw = 0.0025 * 0.3048;                // ft/s/sqrt(h) -> m/s/sqrt(h)
     bias_instability_acc = 0.025;
     bias_instability_ars = 0.0021;
+  } else if (opts.imu_grade == ImuGrade::CONSUMER) {  // consumer-grade MEMS
+    arw = 0.5;
+    vrw = 0.1;
+    bias_instability_acc = 0.5;
+    bias_instability_ars = 100.0;
   } else {  // tactical MEMS, STIM300 class (run_mems_short_simulation.m)
     arw = 0.15;
     vrw = 0.07;
@@ -1017,6 +1023,7 @@ void print_usage(const char* prog) {
       << "                           rtk 0.02/0.04 m (original files)\n"
       << "  --gnss-sigma h,v         override the aiding position sigma [m]\n"
       << "  --imu mems               tactical MEMS (STIM300 class)\n"
+      << "  --imu consumer           consumer-grade MEMS (gyro bias 100 deg/h)\n"
       << "  --tag <str>              output name tag (default <grade>_<nom|obs>)\n"
       << "  --full-cov               append full 3x3 att/vel/pos covariances\n"
       << "                           none = IMU-only; auto-enables init\n"
@@ -1181,8 +1188,11 @@ bool parse_args(int argc, char** argv, Options& opts) {
         opts.imu_grade = ImuGrade::RLG;
       else if (v == "mems")
         opts.imu_grade = ImuGrade::MEMS;
+      else if (v == "consumer")
+        opts.imu_grade = ImuGrade::CONSUMER;
       else {
-        std::cerr << "Unknown --imu value: " << v << " (expected fog|rlg|mems)\n";
+        std::cerr << "Unknown --imu value: " << v
+                  << " (expected fog|rlg|mems|consumer)\n";
         return false;
       }
     } else if (a == "--aiding") {
