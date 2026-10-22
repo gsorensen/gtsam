@@ -1,132 +1,158 @@
-function plot_banana_ml(out_dir)
+function plot_banana_ml(out_dir, scenarios)
 %PLOT_BANANA_ML Uncertainty propagation in three state representations
-%   against a Monte Carlo truth (cf. Brossard et al., 2022).
+%   against a Monte Carlo truth (cf. Brossard et al., T-RO 2022).
 %
-%   Scenario: level flight north at U = 20 m/s, IMU specific force
-%   f = [0 0 -g], no rotation. The initial heading is very uncertain
-%   (sigma 20 deg), the speed is known. Thus the true positions and
-%   velocities spread along circular arcs ("banana").
+%   plot_banana_ml(out_dir)                  both scenarios
+%   plot_banana_ml(out_dir, {'brossard'})    one scenario
 %
-%   Representations (error definition, covariance propagation, samples):
-%     SO(3) x R^6 : R = Rh*Exp(dth), v = vh + dv, p = ph + dp (classic
-%                   error state; linearised propagation)
-%     Pose3 x R^3 : our SE(3) path with GTSAM_POSE3_EXPMAP: position from
-%                   the Pose3 exponential, p = ph + Rh*J_l(th)*rho, velocity
-%                   additive, v = vh + Rh*nu
-%     SE_2(3)     : X = Xh*Exp(xi), xi = [th; nu; rho] (body frame, as in
-%                   GTSAM); v = vh + Rh*J_l(th)*nu, p = ph + Rh*J_l(th)*rho
-%   SE_2(3) propagates the covariance with the exact log-linear model
-%   (Barrau and Bonnabel). Pose3 x R^3 uses the same covariance, because its
-%   coordinates are a fixed linear map of the SE_2(3) coordinates (here
-%   Rh = I). SO(3) x R^6 maps the initial covariance to first order and then
-%   propagates it with the linearised error-state model.
+%   Scenarios:
+%     'heading'  : level flight north at 20 m/s, f = [0 0 -g], no rotation.
+%                  The initial heading is very uncertain (sigma 20 deg), the
+%                  speed is known. STIM300-class white noise. 60 s.
+%     'brossard' : Fig. 2 of Brossard et al.: constant acceleration 1 m/s^2
+%                  along x (north), no rotation, gyro noise about z only
+%                  (sigma 0.03 rad/s for each sample), no accelerometer
+%                  noise, zero initial uncertainty, dt = 0.05 s, 300 steps.
 %
-%   Output in out_dir: banana_position.{pdf,png}, banana_velocity.{pdf,png}
-%   and a printed NEES table: the Monte Carlo samples expressed in the
-%   coordinates of each representation, mean xi'*inv(P)*xi (expected 9) and
-%   the fraction inside the 99.7 % region.
+%   Representations, xi = [th; nu; rho], estimate Xh = (Rh, vh, ph):
+%     SO(3) x R^6 : R = Rh*Exp(th), v = vh + nu,            p = ph + Rh*rho
+%     SE(3) x R^3 : R = Rh*Exp(th), v = vh + nu,            p = ph + Rh*J_l(th)*rho
+%                   (the (R, p) part is SE(3); in GTSAM: Pose3 with
+%                   GTSAM_POSE3_EXPMAP, plus a Vector3 velocity)
+%     SE_2(3)     : R = Rh*Exp(th), v = vh + Rh*J_l(th)*nu, p = ph + Rh*J_l(th)*rho
+%   Each representation propagates its own covariance, linearised in its own
+%   coordinates: P <- F*P*F' + G*Qd*G', with F and G the numerical Jacobians
+%   of the discrete IMU step (the same step as the Monte Carlo truth). The
+%   initial covariance is mapped from the nav-frame SE_2(3) definition with
+%   the Jacobian of the coordinate change.
+%
+%   Output in out_dir, for each scenario s:
+%     banana_<s>_position.{pdf,png}, banana_<s>_velocity.{pdf,png}
+%     banana_<s>_nees.txt : NEES of the Monte Carlo samples in the
+%     coordinates of each representation, for the attitude, velocity and
+%     position blocks (expected 3) and the full state (expected 9), the
+%     fraction of the samples inside the 99.7 % region of the full state,
+%     and the RMS position deviation outside the range of a singular
+%     covariance ('brossard': the NEES uses pinv and cannot see it).
 if nargin < 1, out_dir = '.'; end
+if nargin < 2, scenarios = {'heading', 'brossard'}; end
+for s = 1:numel(scenarios)
+    run_scenario(out_dir, scenarios{s});
+end
+end
+
+function run_scenario(out_dir, name)
 S = pp_style();
 rng(7, 'twister');
+g = 9.81; gn = [0; 0; g];
+N = 3000;                                   % Monte Carlo samples
+switch name
+    case 'heading'
+        dt = 0.01; K = 6000; t_snap = [10 30 60];
+        a_nom = [0; 0; 0]; v0 = [20; 0; 0];
+        Pn0 = diag([deg2rad(0.1)^2 * [1 1], deg2rad(20)^2, 0.1^2 * [1 1 1], 0.5^2 * [1 1 1]]);
+        sig_w = deg2rad(0.15) / 60 / sqrt(dt) * [1; 1; 1];   % per sample [rad/s]
+        sig_a = 0.07 / 60 / sqrt(dt) * [1; 1; 1];            % per sample [m/s^2]
+    case 'brossard'
+        dt = 0.05; K = 300; t_snap = [5 10 15];
+        a_nom = [1; 0; 0]; v0 = [0; 0; 0];
+        Pn0 = zeros(9);
+        sig_w = [0; 0; 0.03];
+        sig_a = [0; 0; 0];
+    otherwise
+        error('plot_banana_ml: unknown scenario %s', name);
+end
+Qd = diag([sig_w; sig_a].^2);
+w_m = [0; 0; 0];                 % measured rate (no nominal rotation)
+f_m = a_nom - gn;                % measured specific force (body = nav, Rh = I)
+k_snap = round(t_snap / dt);
 
-% ---------------- Scenario ----------------
-g    = 9.81;  gn = [0; 0; g];
-U    = 20;                          % m/s
-dt   = 0.01;  T = 60;  t_snap = [10 30 60];
-N    = 3000;                        % Monte Carlo samples
-sig_yaw  = deg2rad(20);
-sig_tilt = deg2rad(0.1);
-sig_v0   = 0.1;                     % m/s, nav frame
-sig_p0   = 0.5;                     % m, nav frame
-arw = deg2rad(0.15) / 60;           % rad/sqrt(s)  (STIM300 class)
-vrw = 0.07 / 60;                    % m/s/sqrt(s)
-f_b = [0; 0; -g];
-
-% Estimate: Rh = I, vh = [U 0 0], ph = vh*t (exact for these inputs)
-Rh = eye(3);  vh0 = [U; 0; 0];
-
-% Initial error, nav frame (left): X0 = Exp(xi_n) * Xh0
-Pn0 = diag([sig_tilt^2 sig_tilt^2 sig_yaw^2, sig_v0^2*[1 1 1], sig_p0^2*[1 1 1]]);
+% ---------------- Estimate (noise-free) ----------------
+Xh = struct('R', eye(3), 'v', v0, 'p', [0; 0; 0]);
+Xh_t = repmat(Xh, 1, numel(t_snap));
 
 % ---------------- Monte Carlo truth ----------------
-xi_n = sqrtm(Pn0) * randn(9, N);
+xi_n = real(sqrtm(Pn0)) * randn(9, N);
 R = zeros(3, 3, N); v = zeros(3, N); p = zeros(3, N);
-for i = 1:N
-    [R(:,:,i), v(:,i), p(:,i)] = se23_exp(xi_n(:,i));
-    v(:,i) = R(:,:,i) * vh0 + v(:,i);         % Exp(xi) * (I, vh0, 0)
+for i = 1:N   % X0 = Exp(xi_n) * Xh0 (nav-frame error)
+    [Ri, vi, pi_] = se23_exp(xi_n(:,i));
+    R(:,:,i) = Ri; v(:,i) = Ri * Xh.v + vi; p(:,i) = Ri * Xh.p + pi_;
 end
-snaps = struct('t', num2cell(t_snap), 'R', [], 'v', [], 'p', []);
-k_snap = round(t_snap / dt);
-for k = 1:round(T / dt)
-    w = arw / sqrt(dt) * randn(3, N);          % true rate = 0 - noise
-    a = vrw / sqrt(dt) * randn(3, N);
-    acc = reshape(pagemtimes(R, reshape(f_b - a, 3, 1, N)), 3, N) + gn;
+snaps = struct('R', cell(1, numel(t_snap)), 'v', [], 'p', []);
+
+% ---------------- Representations ----------------
+reps  = {'SO(3)$\times\mathbf{R}^6$', 'SE(3)$\times\mathbf{R}^3$', 'SE$_2$(3)'};
+plain = {'SO(3) x R^6', 'SE(3) x R^3', 'SE_2(3)'};
+cols  = [S.palette(6,:); S.palette(2,:); S.palette(3,:)];
+P = cell(1, 3); P_t = cell(3, numel(t_snap));
+for r = 1:3   % initial covariance: Jacobian of the coordinate change
+    H = num_jac(@(xi) boxminus(r, nav_exp(xi, Xh), Xh), zeros(9, 1));
+    P{r} = H * Pn0 * H';
+end
+
+% ---------------- Propagation ----------------
+for k = 1:K
+    % truth
+    n = [sig_w; sig_a] .* randn(6, N);
+    w = w_m - n(1:3,:);  f = f_m - n(4:6,:);
+    acc = reshape(pagemtimes(R, reshape(f, 3, 1, N)), 3, N) + gn;
     p = p + v * dt + 0.5 * acc * dt^2;
     v = v + acc * dt;
-    R = pagemtimes(R, so3_exp_batch(-w * dt));
-    j = find(k == k_snap);
-    if ~isempty(j), snaps(j).R = R; snaps(j).v = v; snaps(j).p = p; end
-end
-
-% ---------------- Covariance propagation ----------------
-% SE_2(3), body error xi_b = Ad(Xh^-1) xi_n; ad-hoc order [th nu rho].
-Ad0 = [eye(3) zeros(3,6); -skew(vh0) eye(3) zeros(3); zeros(3,6) eye(3)];
-Pb = Ad0 * Pn0 * Ad0';
-F_se23 = [zeros(3,9); -skew(f_b) zeros(3,6); zeros(3) eye(3) zeros(3)];
-% SO(3) x R^6: [dth (body); dv (nav); dp (nav)], first-order initial map
-G0 = [eye(3) zeros(3,6); -skew(vh0) eye(3) zeros(3); zeros(3,6) eye(3)];
-Ps = G0 * Pn0 * G0';
-F_so3 = [zeros(3,9); -Rh*skew(f_b) zeros(3,6); zeros(3) eye(3) zeros(3)];
-Qc = blkdiag(arw^2 * eye(3), vrw^2 * eye(3), zeros(3));
-Pb_t = cell(1, numel(t_snap)); Ps_t = Pb_t;
-Phi_b = expm(F_se23 * dt); Phi_s = expm(F_so3 * dt);
-for k = 1:round(T / dt)
-    Pb = Phi_b * Pb * Phi_b' + Qc * dt;
-    Ps = Phi_s * Ps * Phi_s' + Qc * dt;
-    j = find(k == k_snap);
-    if ~isempty(j), Pb_t{j} = Pb; Ps_t{j} = Ps; end
-end
-
-% ---------------- Samples of each representation ----------------
-reps = {'SO(3)$\times\mathbf{R}^6$', 'Pose3$\times\mathbf{R}^3$', 'SE$_2$(3)'};
-cols = [S.palette(6,:); S.palette(2,:); S.palette(3,:)];
-c_mc = [0.62 0.62 0.62];
-smp = cell(3, numel(t_snap));
-fprintf('NEES of the Monte Carlo samples in each representation (expected 9):\n');
-fprintf('%6s  %-14s %8s %10s\n', 't [s]', 'representation', 'NEES', 'in 99.7 %');
-for j = 1:numel(t_snap)
-    ph = vh0 * t_snap(j);
-    % SO(3) x R^6
-    e = sqrtm(Ps_t{j}) * randn(9, N);
-    smp{1,j} = struct('p', ph + e(7:9,:), 'v', vh0 + e(4:6,:));
-    % SE_2(3) and Pose3 x R^3 (same coordinates, different velocity map)
-    e = real(sqrtm(Pb_t{j})) * randn(9, N);
-    P2 = zeros(3, N); V2 = zeros(3, N); V3 = zeros(3, N);
-    for i = 1:N
-        Jl = so3_jl(e(1:3,i));
-        P2(:,i) = ph + Rh * Jl * e(7:9,i);
-        V2(:,i) = vh0 + Rh * Jl * e(4:6,i);
-        V3(:,i) = vh0 + Rh * e(4:6,i);
-    end
-    smp{2,j} = struct('p', P2, 'v', V3);
-    smp{3,j} = struct('p', P2, 'v', V2);
-    % NEES: Monte Carlo samples in the coordinates of each representation
-    Rm = snaps(j).R; vm = snaps(j).v; pm = snaps(j).p;
-    xs = zeros(9, N); xp = xs; xb = xs;
-    for i = 1:N
-        th = so3_log(Rh' * Rm(:,:,i));
-        Jl = so3_jl(th);
-        xs(:,i) = [th; vm(:,i) - vh0; pm(:,i) - ph];
-        xb(:,i) = [th; Jl \ (Rh' * (vm(:,i) - vh0)); Jl \ (Rh' * (pm(:,i) - ph))];
-        xp(:,i) = [th; Rh' * (vm(:,i) - vh0); xb(7:9,i)];
-    end
-    q = chi2inv(0.997, 9);
+    R = pagemtimes(R, so3_exp_batch(w * dt));
+    % covariance of each representation, about the estimate
+    Xn = imu_step(Xh, w_m, f_m, dt, gn);
     for r = 1:3
-        X = {xs, xp, xb}; P = {Ps_t{j}, Pb_t{j}, Pb_t{j}};
-        d2 = sum(X{r} .* (P{r} \ X{r}), 1);
-        fprintf('%6g  %-14s %8.2f %9.1f%%\n', t_snap(j), ...
-                regexprep(strrep(reps{r}, '\times', ' x '), '[\$\\{}]|mathbf', ''), mean(d2), 100*mean(d2 <= q));
+        F = num_jac(@(xi) boxminus(r, imu_step(boxplus(r, Xh, xi), w_m, f_m, dt, gn), Xn), zeros(9, 1));
+        G = num_jac(@(nn) boxminus(r, imu_step(Xh, w_m - nn(1:3), f_m - nn(4:6), dt, gn), Xn), zeros(6, 1));
+        P{r} = F * P{r} * F' + G * Qd * G';
     end
+    Xh = Xn;
+    j = find(k == k_snap);
+    if ~isempty(j)
+        snaps(j).R = R; snaps(j).v = v; snaps(j).p = p; Xh_t(j) = Xh;
+        for r = 1:3, P_t{r,j} = P{r}; end
+    end
+end
+
+% ---------------- NEES and samples ----------------
+fid = fopen(fullfile(out_dir, ['banana_' name '_nees.txt']), 'w');
+hdr = sprintf('%6s  %-12s %8s %8s %8s %8s %10s %12s\n', 't [s]', 'repr.', 'att', 'vel', 'pos', 'full', 'in 99.7 %', 'pos out [m]');
+out = sprintf('Scenario %s: NEES of the Monte Carlo samples (blocks: expected 3; full: expected 9)\n%s', name, hdr);
+smp = cell(3, numel(t_snap));
+q = chi2inv(0.997, 9);
+for j = 1:numel(t_snap)
+    Xh = Xh_t(j);
+    for r = 1:3
+        Pr = (P_t{r,j} + P_t{r,j}') / 2;
+        [V, D] = eig(Pr); L = V * sqrt(max(D, 0));
+        e = L * randn(9, N);
+        Zp = zeros(3, N); Zv = Zp; xm = zeros(9, N);
+        for i = 1:N
+            Xs = boxplus(r, Xh, e(:,i)); Zp(:,i) = Xs.p; Zv(:,i) = Xs.v;
+            Xm = struct('R', snaps(j).R(:,:,i), 'v', snaps(j).v(:,i), 'p', snaps(j).p(:,i));
+            xm(:,i) = boxminus(r, Xm, Xh);
+        end
+        smp{r,j} = struct('p', Zp, 'v', Zv);
+        Pi = pinv(Pr);
+        d_full = sum(xm .* (Pi * xm), 1);
+        blk = {1:3, 4:6, 7:9}; d_blk = zeros(1, 3);
+        for b = 1:3
+            ib = blk{b};
+            d_blk(b) = mean(sum(xm(ib,:) .* (pinv(Pr(ib,ib)) * xm(ib,:)), 1));
+        end
+        % Part of the samples outside the range of P (singular P): RMS of
+        % the position block of that part. Zero for a full-rank P.
+        U = V(:, diag(D) > 1e-12 * max(diag(D)));
+        res = xm - U * (U' * xm);
+        out_pos = sqrt(mean(sum(res(7:9,:).^2, 1)));
+        out = [out sprintf('%6g  %-12s %8.2f %8.2f %8.2f %8.2f %9.1f%% %12.3f\n', t_snap(j), plain{r}, ...
+               d_blk, mean(d_full), 100 * mean(d_full <= q), out_pos)]; %#ok<AGROW>
+    end
+end
+fprintf('%s', out); fprintf(fid, '%s', out); fclose(fid);
+if strcmp(name, 'brossard')
+    fprintf(['Note: the gyro noise is about z only, so the covariance is singular\n' ...
+             '(rank 3). The NEES uses pinv; see the column pos out.\n']);
 end
 
 % ---------------- Figures ----------------
@@ -137,11 +163,11 @@ for blk = {'p', 'v'}
     for r = 1:3
         for j = 1:numel(t_snap)
             ax = nexttile(tl);
-            if b == 'p', Y = snaps(j).p; else, Y = snaps(j).v; end
+            Y = snaps(j).(b);
             ylab = ''; if j == 1, ylab = {reps{r}, ['North [' unit(b) ']']}; end
             xlab = ''; if r == 3, xlab = ['East [' unit(b) ']']; end
             pp_axes(ax, S, ylab, xlab);
-            h1 = scatter(ax, Y(2,:), Y(1,:), 3, c_mc, 'filled', 'MarkerFaceAlpha', 0.5);
+            h1 = scatter(ax, Y(2,:), Y(1,:), 3, [0.62 0.62 0.62], 'filled', 'MarkerFaceAlpha', 0.5);
             Z = smp{r,j}.(b);
             h2 = scatter(ax, Z(2,:), Z(1,:), 3, cols(r,:), 'filled', 'MarkerFaceAlpha', 0.35);
             axis(ax, 'equal');
@@ -155,18 +181,66 @@ for blk = {'p', 'v'}
             end
         end
     end
-    % Same limits in each column (truth and all representations)
-    axs = flipud(findobj(fig, 'Type', 'axes'));
+    axs = flipud(findobj(fig, 'Type', 'axes'));   % same limits in each column
     for j = 1:numel(t_snap)
         col = axs(j:numel(t_snap):end);
         xl = cell2mat(get(col, 'XLim')); yl = cell2mat(get(col, 'YLim'));
         set(col, 'XLim', [min(xl(:,1)) max(xl(:,2))], 'YLim', [min(yl(:,1)) max(yl(:,2))]);
     end
     pp_legend(tl, hl, ll, S, numel(hl));
-    if b == 'p', name = 'banana_position'; else, name = 'banana_velocity'; end
-    pp_export(fig, fullfile(out_dir, name));
+    if b == 'p', what = 'position'; else, what = 'velocity'; end
+    pp_export(fig, fullfile(out_dir, sprintf('banana_%s_%s', name, what)));
 end
 end
+
+% ======================= Representations =======================
+
+function X = boxplus(r, Xh, xi)
+th = xi(1:3); nu = xi(4:6); rho = xi(7:9);
+J = so3_jl(th);
+X.R = Xh.R * so3_exp(th);
+switch r
+    case 1, X.v = Xh.v + nu;           X.p = Xh.p + Xh.R * rho;       % SO(3) x R^6
+    case 2, X.v = Xh.v + nu;           X.p = Xh.p + Xh.R * J * rho;   % SE(3) x R^3
+    case 3, X.v = Xh.v + Xh.R * J * nu; X.p = Xh.p + Xh.R * J * rho;  % SE_2(3)
+end
+end
+
+function xi = boxminus(r, X, Xh)
+th = so3_log(Xh.R' * X.R);
+J = so3_jl(th);
+dv = X.v - Xh.v; dp = Xh.R' * (X.p - Xh.p);
+switch r
+    case 1, xi = [th; dv; dp];
+    case 2, xi = [th; dv; J \ dp];
+    case 3, xi = [th; J \ (Xh.R' * dv); J \ dp];
+end
+end
+
+function X = nav_exp(xi, Xh)
+% Exp(xi) * Xh with the SE_2(3) exponential (nav-frame error)
+[R, v, p] = se23_exp(xi);
+X.R = R * Xh.R; X.v = R * Xh.v + v; X.p = R * Xh.p + p;
+end
+
+function X = imu_step(X, w, f, dt, gn)
+% Discrete IMU step (the same as the Monte Carlo truth)
+acc = X.R * f + gn;
+X.p = X.p + X.v * dt + 0.5 * acc * dt^2;
+X.v = X.v + acc * dt;
+X.R = X.R * so3_exp(w * dt);
+end
+
+function J = num_jac(fun, x0)
+% Central-difference Jacobian
+y0 = fun(x0); J = zeros(numel(y0), numel(x0)); h = 1e-6;
+for c = 1:numel(x0)
+    e = zeros(size(x0)); e(c) = h;
+    J(:,c) = (fun(x0 + e) - fun(x0 - e)) / (2 * h);
+end
+end
+
+% ======================= Lie group helpers =======================
 
 function u = unit(b)
 if b == 'p', u = 'm'; else, u = 'm/s'; end
