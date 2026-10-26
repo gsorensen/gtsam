@@ -12,8 +12,10 @@
 #      generator makes the same inputs again if they are needed.
 #
 # Environment:
-#   CASES    case tags <imu>_<nom|obs>[_gnss] (default "fog_nom_gnss
-#            fog_obs_gnss"); without _gnss: the original RTK data sets
+#   CASES    case tags <imu>_<nom|obs>[_gnss|_single] (default "fog_nom_gnss
+#            fog_obs_gnss"); without _gnss: the original RTK data sets;
+#            _single: RTK data and a smoother lag of 10 s, the settings of the
+#            14 Oct single-factor runs (fog_nom_single, fog_obs_single)
 #   MC_RUNS  Monte Carlo runs for each case (default 100)
 #   T9_DIR   storage root (default /Volumes/T9/TAES/longrange)
 #   DATA_DIR local input CSV dir (default parnav_ins_simulator/data)
@@ -34,8 +36,10 @@ mkdir -p "$T9_DIR/results" "$T9_DIR/figures_flight" "$T9_DIR/paper/tables" \
   "$T9_DIR/paper/figures"
 
 for tag in $CASES; do
-  aiding=rtk; base="$tag"
+  aiding=rtk; base="$tag"; lag=""; suffix=""
   [[ "$tag" == *_gnss ]] && { aiding=gnss; base="${tag%_gnss}"; }
+  [[ "$tag" == *_single ]] && { base="${tag%_single}"; lag=10; suffix=_single; }
+  dtag="$base"; [[ "$aiding" = gnss ]] && dtag="${base}_gnss"  # input file tag
   imu="${base%_*}"; ptag="${base#*_}"
   case "$ptag" in nom) profile=nominal ;; obs) profile=observable ;;
     *) echo "Unknown case tag: $tag" >&2; exit 1 ;; esac
@@ -55,6 +59,7 @@ save_figures=$save_fig; run_longrange_simulation") 2>&1 | { grep -v "^Saved .*_n
   out="$REPO/programs/scripts/results/longrange_$tag"
   rm -rf "$out"   # old results of this case only
   AIDING="$aiding" IMU="$imu" PROFILE="$profile" DATA_DIR="$DATA_DIR" MC_RUNS="$MC_RUNS" OUT="$out" \
+    LAG="$lag" TAG_SUFFIX="$suffix" \
     "$REPO/programs/scripts/run_longrange_matrix.sh" 2>&1 | { grep -v "run [0-9]*/\|^saved" || true; } >&2
 
   echo "=== $tag: copy results to $T9_DIR" >&2
@@ -76,7 +81,7 @@ save_figures=$save_fig; run_longrange_simulation") 2>&1 | { grep -v "^Saved .*_n
 
   if [[ "${KEEP_INPUTS:-0}" != 1 ]]; then
     echo "=== $tag: delete input CSVs" >&2
-    find "$DATA_DIR" -maxdepth 1 -name "longrange_${tag}_[0-9]*_cpp.csv" -delete
+    find "$DATA_DIR" -maxdepth 1 -name "longrange_${dtag}_[0-9]*_cpp.csv" -delete
   fi
 done
 find "$T9_DIR" -name '._*' -delete   # macOS metadata files on exFAT
