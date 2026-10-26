@@ -153,8 +153,8 @@ TEST(Pose3AttitudeFactor, CsvBaselineDebug) {
   const gtsam::Pose3 pose(Rz, gtsam::Point3::Zero());
 
   auto noise = gtsam::noiseModel::Isotropic::Sigma(2, 1.0);
-  gtsam::Pose3AttitudeFactor factor(1, nZ_meas, noise,
-                                    gtsam::Unit3(baseline_body));
+  gtsam::AttitudeFactor<gtsam::Pose3> factor(1, nZ_meas, noise,
+                                             gtsam::Unit3(baseline_body));
 
   gtsam::Matrix H;
   gtsam::Vector r = factor.evaluateError(pose, H);

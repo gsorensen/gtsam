@@ -27,6 +27,7 @@
 #include <gtsam/geometry/Pose3.h>
 #include <gtsam/inference/Symbol.h>
 #include <gtsam/navigation/CombinedImuFactor.h>
+#include <gtsam/navigation/CombinedImuFactorGM.h>
 #include <gtsam/navigation/ImuBias.h>
 #include <gtsam/navigation/ImuFactor.h>
 #include <gtsam/navigation/ScenarioRunner.h>
@@ -152,7 +153,7 @@ TEST(CombinedImuFactor, FirstOrderPreIntegratedMeasurements) {
   };
 
   // Actual pre-integrated values
-  PreintegratedCombinedMeasurementsT<TangentPreintegration<imuBias::ConstantBias>, imuBias::ConstantBias> pim(p);
+  PreintegratedCombinedMeasurementsT<TangentPreintegration> pim(p);
   testing::integrateMeasurements(measurements, &pim);
 
   EXPECT(assert_equal(numericalDerivative21<Vector9, Vector3, Vector3>(
@@ -325,13 +326,13 @@ TEST(CombinedImuFactor, Accelerating) {
 }
 
 /* ************************************************************************* */
-// Numerical Jacobian test for GaussMarkov CombinedImuFactor
+// Numerical Jacobian test for the Gauss-Markov sibling of CombinedImuFactor
 TEST(CombinedImuFactor, GaussMarkovJacobians) {
   using GMBias = imuBias::GaussMarkovBias;
-  using GMPreintegration = ManifoldPreintegration<GMBias>;
+  using GMPreintegration = ManifoldPreintegrationT<GMBias>;
   using GMPIM =
-      PreintegratedCombinedMeasurementsT<GMPreintegration, GMBias>;
-  using GMFactor = CombinedImuFactorT<GMPIM, GMBias>;
+      PreintegratedCombinedMeasurementsGMT<GMPreintegration, GMBias>;
+  using GMFactor = CombinedImuFactorGMT<GMPIM, GMBias>;
 
   // Create params
   auto p = PreintegrationCombinedParamsT<GMBias>::MakeSharedD(kGravity);
