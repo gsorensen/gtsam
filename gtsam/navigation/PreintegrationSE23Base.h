@@ -60,8 +60,15 @@ class GTSAM_EXPORT PreintegrationSE23Base {
   Eigen::Matrix<double, 3, 9> gravityVJ_ = Eigen::Matrix<double, 3, 9>::Zero();
   Eigen::Matrix<double, 3, 9> gravityPJ_ = Eigen::Matrix<double, 3, 9>::Zero();
 
-  /// Gravity of one IMU step and its derivative d(gamma)/d(xi).
-  using GravityStep = std::pair<Vector3, Eigen::Matrix<double, 3, 9>>;
+  /// Gravity of one IMU step, its derivative d(gamma)/d(xi), and the body
+  /// gravity gradient R^T d(gamma)/dr R at the nominal state (zero without a
+  /// gradient), which couples the position error into the velocity error in
+  /// the covariance transition.
+  struct GravityStep {
+    Vector3 gamma = Vector3::Zero();
+    Eigen::Matrix<double, 3, 9> dGamma_dXi = Eigen::Matrix<double, 3, 9>::Zero();
+    Matrix3 bodyGradient = Matrix3::Zero();
+  };
 
   PreintegrationSE23Base() : deltaTij_(0.0) {}
   virtual ~PreintegrationSE23Base() = default;

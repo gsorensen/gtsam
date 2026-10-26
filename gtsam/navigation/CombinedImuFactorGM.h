@@ -426,6 +426,16 @@ void PreintegratedCombinedMeasurementsGMT<PreintegrationType, BiasType>::
   F.setZero();
   F.block<9, 9>(0, 0) = A;
 
+  // Gravity along the nominal path with a gradient: gamma(p) - gamma(p_hat)
+  // ~ Gamma (R dP) adds d(dV_dot)/d(dP) = R^T Gamma R to the error dynamics
+  // (E, NavState order [dR, dP, dV]). First order over the step:
+  // A <- A (I + dt E).
+  if (!gamma.bodyGradient.isZero(0.0)) {
+    Matrix9 E = Matrix9::Zero();
+    E.block<3, 3>(6, 3) = gamma.bodyGradient;
+    F.block<9, 9>(0, 0) = A * (Matrix9::Identity() + dt * E);
+  }
+
   // Off-diagonal blocks: NavState dependence on bias.
   // B and C are Jacobians w.r.t. corrected measurements; the bias rows of the
   // covariance hold the CURRENT bias error (its GM decay is applied by the bias

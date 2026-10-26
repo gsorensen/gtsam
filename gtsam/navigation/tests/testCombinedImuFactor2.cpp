@@ -364,6 +364,149 @@ TEST(CombinedImuFactorGM, MonteCarloResidualConsistency) {
 }
 
 /* ************************************************************************* */
+// Gravity along the nominal path in a strong linear gravity field
+// gamma(r) = g0 + Gamma (r - r0), Gamma = diag(-k, -k, 2k), k = 1e-3 1/s^2,
+// so (sqrt(k) T)^2 = 0.9 over the 30 s interval. The truth is the clean
+// preintegration along its own path. Check, for each velocity and position
+// component, sqrt(sample variance of the residual / factor variance): close
+// to 1 with the gravity gradient in the covariance transition, and clearly
+// not 1 without it (W along the path, covariance without the gradient).
+namespace {
+const Matrix3 kGammaStrong = Vector3(-1e-3, -1e-3, 2e-3).asDiagonal();
+
+// Ratio sqrt(diag(S) / diag(Sigma)) over the runs, S the sample covariance
+// of the residual and Sigma the factor covariance, for the 9 navigation
+// components. residual(clean, pim, b_j) returns (r, Sigma).
+template <class MakePim, class Residual>
+Vector9 residualSigmaRatio(MakePim makePim, Residual residual) {
+  const double dt = 0.01, sv = 3e-4, sq = 1.5e-6, sba = 8e-5, sbg = 2e-8;
+  const int N = 3000, M = 200;
+  std::mt19937 gen(11);
+  std::normal_distribution<double> nd;
+  auto rn = [&]() { return Vector3(nd(gen), nd(gen), nd(gen)); };
+  auto measured = [](int k, Vector3& f, Vector3& w) {
+    const double t = 0.01 * k;
+    w = Vector3(0.01 * std::sin(0.05 * t), 0.005, 0.02);
+    f = Vector3(0.3 * std::sin(0.02 * t), 1.2, -9.81);
+  };
+  auto clean = makePim(sv, sq, sba, sbg);
+  for (int k = 0; k < N; ++k) {
+    Vector3 f, w;
+    measured(k, f, w);
+    clean.integrateMeasurement(f, w, dt);
+  }
+  Vector9 S = Vector9::Zero(), Sigma = Vector9::Zero();
+  for (int m = 0; m < M; ++m) {
+    auto pim = makePim(sv, sq, sba, sbg);
+    Vector3 ba = Vector3::Zero(), bg = Vector3::Zero();
+    for (int k = 0; k < N; ++k) {
+      Vector3 f, w;
+      measured(k, f, w);
+      pim.integrateMeasurement(f + ba + sv / std::sqrt(dt) * rn(),
+                               w + bg + sq / std::sqrt(dt) * rn(), dt);
+      ba += sba * std::sqrt(dt) * rn();
+      bg += sbg * std::sqrt(dt) * rn();
+    }
+    const auto [r, C] = residual(clean, pim, imuBias::ConstantBias(ba, bg));
+    const Vector rv = r;
+    const Vector cv = C.diagonal();
+    S += rv.head(9).cwiseAbs2();
+    Sigma += cv.head(9);
+  }
+  return (S.array() / Sigma.array()).sqrt();
+}
+
+// The velocity and position ratios (rows 3-8) are all within [lo, hi].
+bool navRatiosWithin(const Vector9& ratio, double lo, double hi) {
+  return (ratio.tail<6>().array() > lo).all() &&
+         (ratio.tail<6>().array() < hi).all();
+}
+}  // namespace
+
+TEST(CombinedImuFactor2, MonteCarloGravityGradientConsistency) {
+  using CB = imuBias::ConstantBias;
+  using Params = PreintegrationCombinedParamsT<CB>;
+  const Se23 xi(Rot3::Ypr(0.3, 0.02, -0.01), Vector3(60, 0, 0),
+                Point3(0, 0, -1000));
+  auto gravity = [&xi](const Point3& r) {
+    return Vector3(Vector3(0, 0, 9.81) + kGammaStrong * (r - xi.x(1)));
+  };
+  auto gradient = [](const Point3&) { return kGammaStrong; };
+  for (const bool withGradient : {true, false}) {
+    auto makePim = [&](double sv, double sq, double sba, double sbg) {
+      PIM_CB pim(mcParams<Params>(sv, sq, sba, sbg), CB(),
+                 Eigen::Matrix<double, 15, 15>::Zero(),
+                 SE23IncrementModel::ConstantBodyImu);
+      if (withGradient)
+        pim.setGravityAlongPath(xi, gravity, gradient);
+      else
+        pim.setGravityAlongPath(xi, gravity);
+      return pim;
+    };
+    auto residual = [&xi](const PIM_CB& clean, const PIM_CB& pim,
+                          const CB& bj) {
+      Values v;
+      v.insert(0, xi);
+      v.insert(1, clean.predict(xi, CB()));
+      v.insert(2, CB());
+      v.insert(3, bj);
+      const Factor_CB factor(0, 1, 2, 3, pim);
+      return std::make_pair(Vector(factor.unwhitenedError(v)),
+                            Matrix(pim.residualCovariance()));
+    };
+    const Vector9 ratio = residualSigmaRatio(makePim, residual);
+    if (withGradient) {
+      EXPECT(navRatiosWithin(ratio, 0.85, 1.15));
+    } else {
+      EXPECT(!navRatiosWithin(ratio, 0.85, 1.15));
+    }
+  }
+}
+
+TEST(CombinedImuFactorGM, MonteCarloGravityGradientConsistency) {
+  using CB = imuBias::ConstantBias;
+  using Params = PreintegrationCombinedParamsT<CB>;
+  using PIM = PreintegratedCombinedMeasurementsGMT<ManifoldPreintegrationT<CB>, CB>;
+  using Factor = CombinedImuFactorGMT<PIM, CB>;
+  const NavState xi(Rot3::Ypr(0.3, 0.02, -0.01), Point3(0, 0, -1000),
+                    Velocity3(60, 0, 0));
+  auto gravity = [&xi](const Point3& r) {
+    return Vector3(Vector3(0, 0, 9.81) + kGammaStrong * (r - xi.position()));
+  };
+  auto gradient = [](const Point3&) { return kGammaStrong; };
+  for (const bool withGradient : {true, false}) {
+    auto makePim = [&](double sv, double sq, double sba, double sbg) {
+      PIM pim(mcParams<Params>(sv, sq, sba, sbg), CB(),
+              Eigen::Matrix<double, 15, 15>::Zero(), false);
+      if (withGradient)
+        pim.setGravityAlongPath(xi, gravity, gradient);
+      else
+        pim.setGravityAlongPath(xi, gravity);
+      return pim;
+    };
+    auto residual = [&xi](const PIM& clean, const PIM& pim, const CB& bj) {
+      const NavState xj = clean.predict(xi, CB());
+      Values v;
+      v.insert(0, xi.pose());
+      v.insert(1, xi.v());
+      v.insert(2, xj.pose());
+      v.insert(3, xj.v());
+      v.insert(4, CB());
+      v.insert(5, bj);
+      const Factor factor(0, 1, 2, 3, 4, 5, pim);
+      return std::make_pair(Vector(factor.unwhitenedError(v)),
+                            Matrix(pim.residualCovariance()));
+    };
+    const Vector9 ratio = residualSigmaRatio(makePim, residual);
+    if (withGradient) {
+      EXPECT(navRatiosWithin(ratio, 0.85, 1.15));
+    } else {
+      EXPECT(!navRatiosWithin(ratio, 0.85, 1.15));
+    }
+  }
+}
+
+/* ************************************************************************* */
 int main() {
   TestResult tr;
   return TestRegistry::runAllTests(tr);

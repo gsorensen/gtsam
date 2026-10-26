@@ -210,6 +210,14 @@ void PreintegratedCombinedMeasurements2T<PreintegrationType, BiasType>::
   A_i.setZero();
   A_i.block<9, 9>(0, 0) = A;
 
+  // Gravity along the nominal path with a gradient: gamma(p) - gamma(p_hat)
+  // ~ Gamma (R rho) adds d(nu_dot)/d(rho) = R^T Gamma R to the error dynamics
+  // (E). First order over the step: A <- A (I + dt E).
+  Matrix9 E = Matrix9::Zero();
+  E.block<3, 3>(3, 6) = gamma.bodyGradient;
+  if (!gamma.bodyGradient.isZero(0.0))
+    A_i.block<9, 9>(0, 0) = A * (Matrix9::Identity() + dt * E);
+
   // Off-diagonal pose<->bias coupling. The bias rows of the covariance hold the
   // CURRENT bias error, whose GM decay is applied by the bias-block transition
   // A_i.block<6,6>(9,9) below, so d(corrected)/d(bias) = -I for both bias types
@@ -254,7 +262,8 @@ void PreintegratedCombinedMeasurements2T<PreintegrationType, BiasType>::
       biasFcAcc = -1.0 / this->biasHat_.tauAcc();
       biasFcGyro = -1.0 / this->biasHat_.tauGyro();
     }
-    const SE23Covariance Fc = se23ContinuousFc(w_hat, f_hat, biasFcAcc, biasFcGyro);
+    SE23Covariance Fc = se23ContinuousFc(w_hat, f_hat, biasFcAcc, biasFcGyro);
+    Fc.block<9, 9>(0, 0) += E;  // gravity gradient (zero without one)
     const SE23Covariance Qtil = se23ContinuousQtilde(
         aCov, wCov, iCov, this->p().biasAccCovariance,
         this->p().biasOmegaCovariance);

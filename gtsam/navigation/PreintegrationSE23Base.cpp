@@ -86,17 +86,20 @@ void PreintegrationSE23Base<Bias>::integrateMeasurement(
 template <typename Bias>
 typename PreintegrationSE23Base<Bias>::GravityStep
 PreintegrationSE23Base<Bias>::nominalGravity() const {
-  GravityStep step{Vector3::Zero(), Eigen::Matrix<double, 3, 9>::Zero()};
+  GravityStep step;
   if (!nominalStart_) return step;
   // d(X_k)/d(xi) at xi = 0; its rho rows give the position change in the
   // body frame of X_k, so dr/dxi = R_k * H.bottomRows<3>().
   Matrix9 H;
   const Se23 x = predict(*nominalStart_, biasHat_,
                          gravityGradient_ ? &H : nullptr, {});
-  step.first = gravity_(x.x(1));
-  if (gravityGradient_)
-    step.second = gravityGradient_(x.x(1)) * x.rotation().matrix() *
-                  H.bottomRows<3>();
+  step.gamma = gravity_(x.x(1));
+  if (gravityGradient_) {
+    const Matrix3 Gamma = gravityGradient_(x.x(1));
+    const Matrix3 R = x.rotation().matrix();
+    step.dGamma_dXi = Gamma * R * H.bottomRows<3>();
+    step.bodyGradient = R.transpose() * Gamma * R;
+  }
   return step;
 }
 
@@ -111,7 +114,7 @@ template <typename Bias>
 void PreintegrationSE23Base<Bias>::accumulateGravity(const GravityStep& step,
                                                      double dt) {
   if (!nominalStart_) return;
-  const Vector3& gamma = step.first;
+  const Vector3& gamma = step.gamma;
   const Vector3 omega = p().omegaCoriolis.value_or(Vector3::Zero());
   const so3::DexpFunctor earthRotation(-omega * dt);
   const Matrix3 A = earthRotation.Rodrigues().left();
@@ -121,8 +124,8 @@ void PreintegrationSE23Base<Bias>::accumulateGravity(const GravityStep& step,
   gravityV_ = A * gravityV_ + gammaVelocity * gamma * dt;
   // Same recursion for the derivative with respect to xi.
   gravityPJ_ = A * (gravityPJ_ + dt * gravityVJ_) +
-               gammaPosition * step.second * (dt * dt);
-  gravityVJ_ = A * gravityVJ_ + gammaVelocity * step.second * dt;
+               gammaPosition * step.dGamma_dXi * (dt * dt);
+  gravityVJ_ = A * gravityVJ_ + gammaVelocity * step.dGamma_dXi * dt;
 }
 
 //------------------------------------------------------------------------------
