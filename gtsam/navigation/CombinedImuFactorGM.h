@@ -143,16 +143,28 @@ class GTSAM_EXPORT PreintegratedCombinedMeasurementsGMT
   Matrix preintMeasCov() const { return preintMeasCov_; }
 
   /**
-   * Covariance of the factor residual [r_NavState, F b_i - b_j]:
-   * J * preintMeasCov() * J^T with J = diag(I_9, -I_6). The bias rows of
-   * preintMeasCov() have the opposite sign to the bias residual, so the
-   * pose-bias cross-covariances change sign (as in CombinedImuFactor).
+   * Covariance of the factor residual [r_NavState, F b_i - b_j] at a nominal
+   * predicted attitude R_j: J * preintMeasCov() * J^T with
+   *   - J = -I on the bias rows: the bias rows of preintMeasCov() have the
+   *     opposite sign to the bias residual, so the pose-bias
+   *     cross-covariances change sign (as in CombinedImuFactor);
+   *   - in a rotating frame (omegaCoriolis set), d(dV)/d(dP) =
+   *     -R_j^T [Omega]x R_j from the projection P(Y) of predict().
    */
-  Matrix residualCovariance() const {
+  Matrix residualCovarianceAt(const Rot3& predictedAttitude) const {
     Eigen::Matrix<double, 15, 15> J = Eigen::Matrix<double, 15, 15>::Identity();
     J.bottomRightCorner<6, 6>() = -I_6x6;
+    const auto& omega = this->p().omegaCoriolis;
+    if (omega && !omega->isZero(0.0)) {
+      const Matrix3 R = predictedAttitude.matrix();
+      J.block<3, 3>(6, 3) = -R.transpose() * skewSymmetric(*omega) * R;
+    }
     return J * preintMeasCov_ * J.transpose();
   }
+
+  /// Residual covariance at the identity attitude: exact without
+  /// omegaCoriolis; with it, use residualCovarianceAt() at a nominal R_j.
+  Matrix residualCovariance() const { return residualCovarianceAt(Rot3()); }
   /// @}
 
   /// @name Testable
@@ -263,6 +275,17 @@ class GTSAM_EXPORT CombinedImuFactorGMT
                      Key bias_j, const PIM& preintegratedMeasurements)
       : Base(noiseModel::Gaussian::Covariance(
                  preintegratedMeasurements.residualCovariance()),
+             pose_i, vel_i, pose_j, vel_j, bias_i, bias_j),
+        pim_(preintegratedMeasurements) {}
+
+  /// Rotating frame (omegaCoriolis set): the noise model uses
+  /// residualCovarianceAt(predictedAttitude), a nominal attitude at time j.
+  CombinedImuFactorGMT(Key pose_i, Key vel_i, Key pose_j, Key vel_j, Key bias_i,
+                     Key bias_j, const PIM& preintegratedMeasurements,
+                     const Rot3& predictedAttitude)
+      : Base(noiseModel::Gaussian::Covariance(
+                 preintegratedMeasurements.residualCovarianceAt(
+                     predictedAttitude)),
              pose_i, vel_i, pose_j, vel_j, bias_i, bias_j),
         pim_(preintegratedMeasurements) {}
 
@@ -391,7 +414,9 @@ void PreintegratedCombinedMeasurementsGMT<PreintegrationType, BiasType>::
 
   Matrix9 A;
   Matrix93 B, C;
+  const auto gamma = this->nominalGravity();
   PreintegrationType::update(measuredAcc, measuredOmega, dt, &A, &B, &C);
+  this->accumulateGravity(gamma, dt);
 
   Matrix3 theta_H_omega = C.topRows<3>();
   Matrix3 pos_H_acc = B.middleRows<3>(3);

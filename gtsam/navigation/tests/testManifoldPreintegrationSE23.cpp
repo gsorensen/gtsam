@@ -11,6 +11,7 @@
  */
 
 #include <gtsam/base/numericalDerivative.h>
+#include <gtsam/navigation/ImuFactor.h>
 #include <gtsam/navigation/ManifoldPreintegrationSE23.h>
 
 #include <CppUnitLite/TestHarness.h>
@@ -336,6 +337,230 @@ TEST(ManifoldPreintegrationSE23, FullModelBiasJacobianLargeOmega) {
   };
   EXPECT(assert_equal(numericalDerivative11<Vector9, Bias>(f, biasHat),
                       Matrix(H), 1e-5));
+}
+
+/* ************************************************************************* */
+// Rotating navigation frame (omegaCoriolis set): check predict() Jacobians.
+// A large rate (0.1 rad/s) makes the Earth-rotation terms visible.
+static std::shared_ptr<PreintegrationParams> RotatingParams(
+    const Vector3& omega) {
+  auto p = std::make_shared<PreintegrationParams>(*testing::Params());
+  p->omegaCoriolis = omega;
+  return p;
+}
+
+TEST(ManifoldPreintegrationSE23, RotatingPredictJacobians) {
+  testing::SomeMeasurements measurements;
+  ManifoldPreintegrationSE23<> pim(RotatingParams(Vector3(0.02, -0.05, 0.1)));
+  testing::integrateMeasurements(measurements, &pim);
+
+  const Se23 x1(Rot3::Ypr(0.2, -0.1, 0.3), Vector3(3.0, -1.0, 0.5),
+                Point3(30.0, -20.0, 10.0));
+  const Bias bias(Vector3(0.01, -0.02, 0.005), Vector3(-0.001, 0.002, 0.003));
+
+  Matrix9 aH1;
+  Matrix96 aH2;
+  pim.predict(x1, bias, aH1, aH2);
+  std::function<Se23(const Se23&, const Bias&)> f =
+      [&pim](const Se23& x, const Bias& b) { return pim.predict(x, b, {}, {}); };
+  EXPECT(assert_equal(numericalDerivative21(f, x1, bias), aH1, 1e-5));
+  EXPECT(assert_equal(numericalDerivative22(f, x1, bias), aH2, 1e-5));
+}
+
+/* ************************************************************************* */
+// Rotating prediction must agree with the stock NavState rotating prediction
+// (NavState::predictPIM via PreintegratedImuMeasurements). One IMU sample
+// only: the two preintegrators then give the same increment, so any
+// difference comes from the rotating-frame prediction.
+TEST(ManifoldPreintegrationSE23, RotatingMatchesNavState) {
+  const auto p = RotatingParams(Vector3(0.02, -0.05, 0.1));
+  ManifoldPreintegrationSE23<> pim(p);
+  PreintegratedImuMeasurements pimNav(p);
+  const Vector3 acc(0.3, -0.2, 9.9), omega(0.1, -0.2, 0.3);
+  pim.integrateMeasurement(acc, omega, 0.5);
+  pimNav.integrateMeasurement(acc, omega, 0.5);
+
+  const Rot3 R1 = Rot3::Ypr(0.2, -0.1, 0.3);
+  const Vector3 v1(3.0, -1.0, 0.5);
+  const Point3 p1(30.0, -20.0, 10.0);
+  // Zero bias: the two classes use different first-order bias corrections.
+  const Bias bias;
+
+  const Se23 x2 = pim.predict(Se23(R1, v1, p1), bias);
+  const NavState n2 = pimNav.predict(NavState(R1, p1, v1), bias);
+  EXPECT(assert_equal(n2.attitude(), x2.rotation(), 1e-9));
+  EXPECT(assert_equal(n2.velocity(), x2.x(0), 1e-9));
+  EXPECT(assert_equal(n2.position(), x2.x(1), 1e-9));
+}
+
+/* ************************************************************************* */
+// Physical check: a body at rest in ECEF. The IMU measures the Earth rate and
+// the reaction to gravitation minus centrifugal acceleration. The rotating
+// prediction must keep the state at rest.
+TEST(ManifoldPreintegrationSE23, RotatingStationaryEcef) {
+  const Vector3 omegaIE(0, 0, 7.292115e-5);
+  const Point3 r(3.0e6, 1.0e6, 5.4e6);
+  const Vector3 gamma = -9.8 * r.normalized();  // gravitation only
+  const Rot3 R = Rot3::Ypr(0.3, 0.2, -0.1);
+  const Vector3 omegaBody = R.unrotate(omegaIE);
+  const Vector3 f = R.unrotate(omegaIE.cross(omegaIE.cross(r)) - gamma);
+
+  auto p = RotatingParams(omegaIE);
+  p->n_gravity = gamma;
+  // ConstantBodyImu is exact for constant body-frame measurements.
+  ManifoldPreintegrationSE23<> pim(p, Bias(),
+                                   SE23IncrementModel::ConstantBodyImu);
+  const double dt = 0.01;
+  for (int k = 0; k < 1000; ++k) pim.integrateMeasurement(f, omegaBody, dt);
+
+  const Se23 x1(R, Vector3::Zero(), r);
+  const Se23 x2 = pim.predict(x1, Bias());
+  EXPECT(assert_equal(R, x2.rotation(), 1e-9));
+  EXPECT(assert_equal(Vector3(Vector3::Zero()), x2.x(0), 1e-6));
+  EXPECT(assert_equal(r, x2.x(1), 1e-5));
+}
+
+/* ************************************************************************* */
+// Gravity along the nominal path. (1) Constant gravity must give the closed
+// form W of the rotating prediction. (2) A 600 s flight in ECEF with
+// point-mass gravity: one long PIM must match the truth from one-step PIMs,
+// each with the gravity at its start position.
+namespace {
+const Vector3 kOmegaIE(0, 0, 7.292115e-5);
+Vector3 pointMassGravity(const Point3& r) {
+  return -3.986004418e14 / std::pow(r.norm(), 3) * r;
+}
+Matrix3 pointMassGradient(const Point3& r) {
+  const Vector3 u = r.normalized();
+  return -3.986004418e14 / std::pow(r.norm(), 3) *
+         (I_3x3 - 3.0 * u * u.transpose());
+}
+}  // namespace
+
+TEST(ManifoldPreintegrationSE23, AlongPathConstantGravity) {
+  const Vector3 g(0.3, -0.2, -9.8);
+  auto p = RotatingParams(kOmegaIE);
+  p->n_gravity = g;
+  ManifoldPreintegrationSE23<> pimClosed(p), pimPath(p);
+  const Se23 x1(Rot3::Ypr(0.2, -0.1, 0.3), Vector3(3.0, -1.0, 0.5),
+                Point3(3.0e6, 1.0e6, 5.4e6));
+  pimPath.setGravityAlongPath(x1, [&g](const Point3&) { return g; });
+  testing::SomeMeasurements measurements;
+  testing::integrateMeasurements(measurements, &pimClosed);
+  testing::integrateMeasurements(measurements, &pimPath);
+  EXPECT(assert_equal(pimClosed.predict(x1, Bias()), pimPath.predict(x1, Bias()),
+                      1e-9));
+}
+
+TEST(ManifoldPreintegrationSE23, AlongPathMovingEcef) {
+  const Point3 r0(3.0e6, 1.0e6, 5.4e6);
+  const Rot3 R0 = Rot3::Ypr(0.3, 0.2, -0.1);
+  const Vector3 v0 = 75.0 * kOmegaIE.cross(r0).normalized();  // eastward
+  const Vector3 f = R0.unrotate(-pointMassGravity(r0));
+  const Vector3 w = R0.unrotate(kOmegaIE) + Vector3(0, 0, 0.002);
+  const double dt = 0.01;
+  const int N = 60000;  // 600 s
+  const Se23 x0(R0, v0, r0);
+
+  // Truth: one-step PIMs with the gravity at the start of each step.
+  Se23 truth = x0;
+  for (int k = 0; k < N; ++k) {
+    auto pk = RotatingParams(kOmegaIE);
+    pk->n_gravity = pointMassGravity(truth.x(1));
+    ManifoldPreintegrationSE23<> step(pk, Bias(),
+                                      SE23IncrementModel::ConstantBodyImu);
+    step.integrateMeasurement(f, w, dt);
+    truth = step.predict(truth, Bias());
+  }
+
+  auto p = RotatingParams(kOmegaIE);
+  p->n_gravity = pointMassGravity(r0);
+  ManifoldPreintegrationSE23<> pimPath(p, Bias(),
+                                       SE23IncrementModel::ConstantBodyImu);
+  ManifoldPreintegrationSE23<> pimStart(p, Bias(),
+                                        SE23IncrementModel::ConstantBodyImu);
+  pimPath.setGravityAlongPath(x0, pointMassGravity);
+  for (int k = 0; k < N; ++k) {
+    pimPath.integrateMeasurement(f, w, dt);
+    pimStart.integrateMeasurement(f, w, dt);
+  }
+  const Se23 path = pimPath.predict(x0, Bias());
+  const Se23 start = pimStart.predict(x0, Bias());
+  EXPECT(assert_equal(truth.x(1), path.x(1), 1e-3));
+  EXPECT(assert_equal(truth.x(0), path.x(0), 1e-5));
+  // Gravity fixed at the start position is far off after 600 s.
+  EXPECT((truth.x(1) - start.x(1)).norm() > 100.0);
+}
+
+/* ************************************************************************* */
+// Gravity along the nominal path with the gravity gradient: W is coupled to
+// X_i to first order. (1) predict() Jacobians. (2) A 600 s ECEF flight from
+// a nominal start 500 m, 0.5 m/s and 1 mrad off the true start: the coupled
+// prediction must be much closer to the truth than the uncoupled one.
+TEST(ManifoldPreintegrationSE23, AlongPathCoupledJacobians) {
+  const Point3 r0(3.0e6, 1.0e6, 5.4e6);
+  const Se23 xNom(Rot3::Ypr(0.3, 0.2, -0.1),
+                  75.0 * kOmegaIE.cross(r0).normalized(), r0);
+  auto p = RotatingParams(kOmegaIE);
+  ManifoldPreintegrationSE23<> pim(p);
+  pim.setGravityAlongPath(xNom, pointMassGravity, pointMassGradient);
+  const Vector3 f = xNom.rotation().unrotate(-pointMassGravity(r0));
+  for (int k = 0; k < 2000; ++k)
+    pim.integrateMeasurement(f, Vector3(0.001, -0.002, 0.003), 0.01);
+
+  Vector9 offset;
+  offset << 0.001, -0.002, 0.001, 0.5, -0.3, 0.2, 300.0, -200.0, 100.0;
+  const Se23 x1 = xNom.retract(offset);
+  const Bias bias(Vector3(0.01, -0.02, 0.005), Vector3(-0.001, 0.002, 0.003));
+  Matrix9 aH1;
+  Matrix96 aH2;
+  pim.predict(x1, bias, aH1, aH2);
+  std::function<Se23(const Se23&, const Bias&)> fp =
+      [&pim](const Se23& x, const Bias& b) { return pim.predict(x, b, {}, {}); };
+  // ECEF positions (~6e6 m): a step of 1e-5 gives ~1e-4 rounding noise in
+  // the finite differences, so use 1e-3 and compare relative to the norm.
+  const Matrix nH1 = numericalDerivative21(fp, x1, bias, 1e-3);
+  const Matrix nH2 = numericalDerivative22(fp, x1, bias, 1e-3);
+  EXPECT((nH1 - aH1).norm() < 1e-6 * aH1.norm());
+  EXPECT((nH2 - aH2).norm() < 1e-6 * aH2.norm());
+}
+
+TEST(ManifoldPreintegrationSE23, AlongPathCoupledOffsetStart) {
+  const Point3 r0(3.0e6, 1.0e6, 5.4e6);
+  const Rot3 R0 = Rot3::Ypr(0.3, 0.2, -0.1);
+  const Se23 x0(R0, 75.0 * kOmegaIE.cross(r0).normalized(), r0);
+  const Vector3 f = R0.unrotate(-pointMassGravity(r0));
+  const Vector3 w = R0.unrotate(kOmegaIE) + Vector3(0, 0, 0.002);
+  const double dt = 0.01;
+  const int N = 60000;  // 600 s
+
+  Se23 truth = x0;
+  for (int k = 0; k < N; ++k) {
+    auto pk = RotatingParams(kOmegaIE);
+    pk->n_gravity = pointMassGravity(truth.x(1));
+    ManifoldPreintegrationSE23<> step(pk, Bias(),
+                                      SE23IncrementModel::ConstantBodyImu);
+    step.integrateMeasurement(f, w, dt);
+    truth = step.predict(truth, Bias());
+  }
+
+  Vector9 offset;
+  offset << 0.001, 0.0, 0.0, 0.5, 0.0, 0.0, 500.0, 0.0, 0.0;
+  const Se23 xNom = x0.retract(offset);
+  auto p = RotatingParams(kOmegaIE);
+  ManifoldPreintegrationSE23<> coupled(p, Bias(),
+                                       SE23IncrementModel::ConstantBodyImu);
+  ManifoldPreintegrationSE23<> uncoupled(p, Bias(),
+                                         SE23IncrementModel::ConstantBodyImu);
+  coupled.setGravityAlongPath(xNom, pointMassGravity, pointMassGradient);
+  uncoupled.setGravityAlongPath(xNom, pointMassGravity);
+  for (int k = 0; k < N; ++k) {
+    coupled.integrateMeasurement(f, w, dt);
+    uncoupled.integrateMeasurement(f, w, dt);
+  }
+  const double eC = (coupled.predict(x0, Bias()).x(1) - truth.x(1)).norm();
+  const double eU = (uncoupled.predict(x0, Bias()).x(1) - truth.x(1)).norm();
+  EXPECT(eC < 0.01 * eU);
 }
 
 /* ************************************************************************* */

@@ -101,16 +101,28 @@ class GTSAM_EXPORT PreintegratedCombinedMeasurements2T
   Matrix preintMeasCov() const { return preintMeasCov_; }
 
   /**
-   * Covariance of the factor residual [r_SE23, b_j - F b_i]:
-   * J * preintMeasCov() * J^T with J = diag(I_9, -I_6). The bias rows of
-   * preintMeasCov() have the opposite sign to the bias residual, so the
-   * pose-bias cross-covariances change sign (as in CombinedImuFactor).
+   * Covariance of the factor residual [r_SE23, b_j - F b_i] at a nominal
+   * predicted attitude R_j: J * preintMeasCov() * J^T with
+   *   - J = -I on the bias rows: the bias rows of preintMeasCov() have the
+   *     opposite sign to the bias residual, so the pose-bias
+   *     cross-covariances change sign (as in CombinedImuFactor);
+   *   - in a rotating frame (omegaCoriolis set), d(nu)/d(rho) =
+   *     -R_j^T [Omega]x R_j from the projection P(Y) of predict().
    */
-  Matrix residualCovariance() const {
+  Matrix residualCovarianceAt(const Rot3& predictedAttitude) const {
     Eigen::Matrix<double, 15, 15> J = Eigen::Matrix<double, 15, 15>::Identity();
     J.bottomRightCorner<6, 6>() = -I_6x6;
+    const auto& omega = this->p().omegaCoriolis;
+    if (omega && !omega->isZero(0.0)) {
+      const Matrix3 R = predictedAttitude.matrix();
+      J.block<3, 3>(3, 6) = -R.transpose() * skewSymmetric(*omega) * R;
+    }
     return J * preintMeasCov_ * J.transpose();
   }
+
+  /// Residual covariance at the identity attitude: exact without
+  /// omegaCoriolis; with it, use residualCovarianceAt() at a nominal R_j.
+  Matrix residualCovariance() const { return residualCovarianceAt(Rot3()); }
 
   /// @}
   /// @name Testable
@@ -182,8 +194,10 @@ void PreintegratedCombinedMeasurements2T<PreintegrationType, BiasType>::
   Matrix9 A;
   Matrix93 B, C;
   Vector3 f_hat, w_hat;
+  const auto gamma = this->nominalGravity();
   PreintegrationType::update(measuredAcc, measuredOmega, dt, &A, &B, &C, &f_hat,
                              &w_hat);
+  this->accumulateGravity(gamma, dt);
 
   // Row blocks for the SE_2(3) tangent: [0..2] theta, [3..5] nu, [6..8] rho.
   const Matrix3 theta_H_omega = C.topRows<3>();
@@ -297,6 +311,17 @@ class GTSAM_EXPORT CombinedImuFactor2T
                       const PIM& preintegratedMeasurements)
       : Base(noiseModel::Gaussian::Covariance(
                  preintegratedMeasurements.residualCovariance()),
+             state_i, state_j, bias_i, bias_j),
+        pim_(preintegratedMeasurements) {}
+
+  /// Rotating frame (omegaCoriolis set): the noise model uses
+  /// residualCovarianceAt(predictedAttitude), a nominal attitude at time j.
+  CombinedImuFactor2T(Key state_i, Key state_j, Key bias_i, Key bias_j,
+                      const PIM& preintegratedMeasurements,
+                      const Rot3& predictedAttitude)
+      : Base(noiseModel::Gaussian::Covariance(
+                 preintegratedMeasurements.residualCovarianceAt(
+                     predictedAttitude)),
              state_i, state_j, bias_i, bias_j),
         pim_(preintegratedMeasurements) {}
 

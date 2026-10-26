@@ -182,6 +182,7 @@ inline Matrix96 se23_G_j_full(const Vector3& w_hat, const Vector3& f_hat,
 template <typename Bias>
 void ManifoldPreintegrationSE23<Bias>::resetIntegration() {
   deltaTij_ = 0.0;
+  this->resetGravityAlongPath();
   deltaXij_ = Se23();
   delRdelBiasOmega_.setZero();
   delNUdelBiasAcc_.setZero();

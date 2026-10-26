@@ -228,6 +228,39 @@ TEST(CombinedImuFactor2, CovarianceLayout) {
 }
 
 /* ************************************************************************* */
+// residualCovarianceAt() is J * preintMeasCov() * J^T with J = -I on the
+// bias rows and, in a rotating frame, d(X_pred)/d(Delta) of
+// predictRotating() at the predicted attitude on the pose rows.
+TEST(CombinedImuFactor2, RotatingResidualCovariance) {
+  Matrix J = Matrix::Identity(15, 15);
+  J.bottomRightCorner<6, 6>() = -I_6x6;
+
+  auto p = CombinedParamsCB();
+  PIM_CB pimInertial(p);
+  testing::SomeMeasurements measurements;
+  for (const auto& m : measurements)
+    pimInertial.integrateMeasurement(m.acc, m.gyro, m.dt);
+  EXPECT(assert_equal(Matrix(J * pimInertial.preintMeasCov() * J.transpose()),
+                      pimInertial.residualCovarianceAt(Rot3::Yaw(0.4))));
+
+  auto pr = std::make_shared<PreintegrationCombinedParamsT<
+      imuBias::ConstantBias>>(*CombinedParamsCB());
+  pr->omegaCoriolis = Vector3(0.02, -0.05, 0.1);
+  PIM_CB pim(pr);
+  for (const auto& m : measurements)
+    pim.integrateMeasurement(m.acc, m.gyro, m.dt);
+
+  const Se23 x1(Rot3::Ypr(0.2, -0.1, 0.3), Vector3(3.0, -1.0, 0.5),
+                Point3(30.0, -20.0, 10.0));
+  Matrix9 H_Delta;
+  const Se23 x2 = pim.predictRotating(x1, pim.deltaXij(), *pr->omegaCoriolis,
+                                      {}, H_Delta);
+  J.block<9, 9>(0, 0) = H_Delta;
+  EXPECT(assert_equal(Matrix(J * pim.preintMeasCov() * J.transpose()),
+                      pim.residualCovarianceAt(x2.rotation()), 1e-12));
+}
+
+/* ************************************************************************* */
 // Monte Carlo consistency of the factor noise model over a 30 s interval with
 // IMU noise and a bias random walk: the mean of r^T Sigma^-1 r over the runs
 // must be close to 15 (it was ~80 when the pose-bias cross-covariances had

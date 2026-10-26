@@ -77,7 +77,52 @@ void PreintegrationSE23Base<Bias>::integrateMeasurement(
     const Vector3& measuredAcc, const Vector3& measuredOmega, double dt) {
   Matrix9 A;
   Matrix93 B, C;
+  const GravityStep gamma = nominalGravity();
   update(measuredAcc, measuredOmega, dt, &A, &B, &C);
+  accumulateGravity(gamma, dt);
+}
+
+//------------------------------------------------------------------------------
+template <typename Bias>
+typename PreintegrationSE23Base<Bias>::GravityStep
+PreintegrationSE23Base<Bias>::nominalGravity() const {
+  GravityStep step{Vector3::Zero(), Eigen::Matrix<double, 3, 9>::Zero()};
+  if (!nominalStart_) return step;
+  // d(X_k)/d(xi) at xi = 0; its rho rows give the position change in the
+  // body frame of X_k, so dr/dxi = R_k * H.bottomRows<3>().
+  Matrix9 H;
+  const Se23 x = predict(*nominalStart_, biasHat_,
+                         gravityGradient_ ? &H : nullptr, {});
+  step.first = gravity_(x.x(1));
+  if (gravityGradient_)
+    step.second = gravityGradient_(x.x(1)) * x.rotation().matrix() *
+                  H.bottomRows<3>();
+  return step;
+}
+
+//------------------------------------------------------------------------------
+// One step of the world-frame gravity part of W (lifted coordinates):
+//   g_p <- A (g_p + dt g_v) + Gamma_p gamma dt^2
+//   g_v <- A g_v + Gamma_v gamma dt
+// with A = Exp(-Omega dt). For constant gamma this gives the W of
+// predictRotating() over the whole interval.
+//------------------------------------------------------------------------------
+template <typename Bias>
+void PreintegrationSE23Base<Bias>::accumulateGravity(const GravityStep& step,
+                                                     double dt) {
+  if (!nominalStart_) return;
+  const Vector3& gamma = step.first;
+  const Vector3 omega = p().omegaCoriolis.value_or(Vector3::Zero());
+  const so3::DexpFunctor earthRotation(-omega * dt);
+  const Matrix3 A = earthRotation.Rodrigues().left();
+  const Matrix3 gammaVelocity = earthRotation.Jacobian().left();
+  const Matrix3 gammaPosition = gammaVelocity - earthRotation.Gamma().left();
+  gravityP_ = A * (gravityP_ + dt * gravityV_) + gammaPosition * gamma * (dt * dt);
+  gravityV_ = A * gravityV_ + gammaVelocity * gamma * dt;
+  // Same recursion for the derivative with respect to xi.
+  gravityPJ_ = A * (gravityPJ_ + dt * gravityVJ_) +
+               gammaPosition * step.second * (dt * dt);
+  gravityVJ_ = A * gravityVJ_ + gammaVelocity * step.second * dt;
 }
 
 //------------------------------------------------------------------------------
@@ -109,6 +154,19 @@ Se23 PreintegrationSE23Base<Bias>::predict(
   Matrix9 D_Delta_bc;
   const Se23 Delta =
       Se23::Expmap(bc, (H1 || H2) ? &D_Delta_bc : nullptr);
+
+  // Rotating navigation frame (omegaCoriolis set, e.g. ECEF), or gravity
+  // along the nominal path.
+  const auto& omegaCoriolis = p().omegaCoriolis;
+  const bool rotating = omegaCoriolis && !omegaCoriolis->isZero(0.0);
+  if (rotating || gravityAlongPath()) {
+    Matrix9 D_XPred_Delta;
+    const Se23 X_pred = predictRotating(
+        state_i, Delta, omegaCoriolis.value_or(Vector3::Zero()), H1,
+        H2 ? &D_XPred_Delta : nullptr);
+    if (H2) *H2 = D_XPred_Delta * D_Delta_bc * D_bc_bias;
+    return X_pred;
+  }
 
   // 3. Phi_t(X_i, dt) = (R_i, v_i, p_i + dt * v_i).
   //    Jacobian of Phi wrt X_i computed below in tangent coords.
@@ -161,6 +219,96 @@ Se23 PreintegrationSE23Base<Bias>::predict(
     *H2 = D_XPred_Delta * D_Delta_bc * D_bc_bias;
   }
   return X_pred;
+}
+
+//------------------------------------------------------------------------------
+// SE_2(3) prediction in a frame that rotates at the constant rate Omega
+// (Brossard et al., "Associating Uncertainty to Extended Poses for on Lie
+// Group IMU Preintegration with Rotating Earth"). Same form as NavState's
+// PIMPredictionRotating:
+//
+//   X_pred = P( W * Phi_t(L(X_i), dt) * Delta )
+//
+// where:
+//   L(X) = (R, v + Omega x p, p)   — lift to transported velocity
+//   P(Y) = (R, v - Omega x p, p)   — project back to frame velocity
+//   W    = (A, Gamma_v g dt, Gamma_p g dt^2),  A = Exp(-Omega dt),
+//          Gamma_v = J_l(-Omega dt), Gamma_p = J_l - Gamma_2,l.
+// W reduces to Gamma_t(g, dt) when Omega = 0. L and P give the centrifugal
+// term, so n_gravity must be the gravitation only.
+//------------------------------------------------------------------------------
+template <typename Bias>
+Se23 PreintegrationSE23Base<Bias>::predictRotating(
+    const Se23& state_i, const Se23& Delta, const Vector3& omega,
+    OptionalJacobian<9, 9> H1, OptionalJacobian<9, 9> H2) const {
+  const double dt = deltaTij_;
+  const Matrix3 omegaCross = skewSymmetric(omega);
+
+  // W: Earth rotation over dt plus gravity (constant n_gravity, or the
+  // gravity accumulated along the nominal path).
+  const so3::DexpFunctor earthRotation(-omega * dt);
+  const Rot3 A(earthRotation.Rodrigues().left());
+  Vector3 W_v = gravityV_, W_p = gravityP_;
+  if (!gravityAlongPath()) {
+    const Matrix3 gammaVelocity = earthRotation.Jacobian().left();
+    const Matrix3 gammaPosition = gammaVelocity - earthRotation.Gamma().left();
+    const Vector3& g = p().n_gravity;
+    W_v = gammaVelocity * g * dt;
+    W_p = gammaPosition * g * (dt * dt);
+  }
+  // First-order coupling to X_i: W += dW/dxi * xi, xi = Local(X_nom, X_i).
+  // Body perturbation of W: nu = A^T dW_v, rho = A^T dW_p.
+  const bool coupled = gravityAlongPath() && gravityGradient_;
+  Matrix9 D_W_X;
+  if (coupled) {
+    Matrix9 D_xi_X;
+    const Vector9 xi =
+        nominalStart_->localCoordinates(state_i, {}, H1 ? &D_xi_X : nullptr);
+    W_v += gravityVJ_ * xi;
+    W_p += gravityPJ_ * xi;
+    if (H1) {
+      Matrix9 D_W_xi = Matrix9::Zero();
+      D_W_xi.block<3, 9>(3, 0) = A.transpose() * gravityVJ_;
+      D_W_xi.block<3, 9>(6, 0) = A.transpose() * gravityPJ_;
+      D_W_X = D_W_xi * D_xi_X;
+    }
+  }
+  const Se23 W(A, W_v, W_p);
+
+  // L(X_i). Body perturbation: nu_L = nu + R^T [Omega]x R rho.
+  const Matrix3 Ri = state_i.rotation().matrix();
+  const Vector3 L_v = state_i.x(0) + omegaCross * state_i.x(1);
+  const Vector3 L_p = state_i.x(1);
+  Matrix9 D_L_X = I_9x9;
+  D_L_X.block<3, 3>(3, 6) = Ri.transpose() * omegaCross * Ri;
+
+  // Phi_t(L, dt) = (R, v, p + dt v). Body perturbation: rho += dt nu.
+  const Vector3 Phi_p = L_p + dt * L_v;
+  const Se23 Phi(state_i.rotation(), L_v, Phi_p);
+  Matrix9 D_Phi_L = I_9x9;
+  D_Phi_L.block<3, 3>(6, 3) = dt * I_3x3;
+
+  // Y = W * Phi * Delta.
+  Matrix9 D_WPhi_W, D_WPhi_Phi, D_Y_WPhi, D_Y_Delta;
+  const Se23 WPhi = W.compose(Phi, (coupled && H1) ? &D_WPhi_W : nullptr,
+                              H1 ? &D_WPhi_Phi : nullptr);
+  const Se23 Y = WPhi.compose(Delta, H1 ? &D_Y_WPhi : nullptr,
+                              H2 ? &D_Y_Delta : nullptr);
+
+  // P(Y). Body perturbation: nu_P = nu - R^T [Omega]x R rho.
+  const Matrix3 Rj = Y.rotation().matrix();
+  const Vector3 P_v = Y.x(0) - omegaCross * Y.x(1);
+  const Vector3 P_p = Y.x(1);
+  Matrix9 D_P_Y = I_9x9;
+  D_P_Y.block<3, 3>(3, 6) = -Rj.transpose() * omegaCross * Rj;
+
+  if (H1) {
+    Matrix9 D_Y_X = D_WPhi_Phi * D_Phi_L * D_L_X;
+    if (coupled) D_Y_X += D_WPhi_W * D_W_X;
+    *H1 = D_P_Y * D_Y_WPhi * D_Y_X;
+  }
+  if (H2) *H2 = D_P_Y * D_Y_Delta;
+  return Se23(Y.rotation(), P_v, P_p);
 }
 
 //------------------------------------------------------------------------------

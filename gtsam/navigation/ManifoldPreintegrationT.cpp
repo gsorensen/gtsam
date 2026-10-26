@@ -73,6 +73,7 @@ inline NavState cbiMeanStep(const NavState& X, const Vector3& acc,
 template <typename Bias>
 void ManifoldPreintegrationT<Bias>::resetIntegration() {
   deltaTij_ = 0.0;
+  this->resetGravityAlongPath();
   deltaXij_ = NavState();
   delRdelBiasOmega_.setZero();
   delPdelBiasAcc_.setZero();

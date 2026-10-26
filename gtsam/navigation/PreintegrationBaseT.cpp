@@ -24,7 +24,6 @@
 #include <gtsam/navigation/PreintegrationBaseT.h>
 
 #include <cassert>
-#include <stdexcept>
 
 #include "gtsam/navigation/ImuBias.h"
 
@@ -122,7 +121,52 @@ void PreintegrationBaseT<Bias>::integrateMeasurement(
   // even when not of interest to the caller. Provide scratch space here.
   Matrix9 A;
   Matrix93 B, C;
+  const GravityStep gamma = nominalGravity();
   update(measuredAcc, measuredOmega, dt, &A, &B, &C);
+  accumulateGravity(gamma, dt);
+}
+
+//------------------------------------------------------------------------------
+template <typename Bias>
+typename PreintegrationBaseT<Bias>::GravityStep
+PreintegrationBaseT<Bias>::nominalGravity() const {
+  GravityStep step{Vector3::Zero(), Eigen::Matrix<double, 3, 9>::Zero()};
+  if (!nominalStart_) return step;
+  // d(X_k)/d(xi) at xi = 0; its dP rows give the position change in the
+  // body frame of X_k, so dr/dxi = R_k * H.middleRows<3>(3).
+  Matrix9 H;
+  const NavState x = predict(*nominalStart_, biasHat_,
+                             gravityGradient_ ? &H : nullptr, {});
+  step.first = gravity_(x.position());
+  if (gravityGradient_)
+    step.second =
+        gravityGradient_(x.position()) * x.R() * H.middleRows<3>(3);
+  return step;
+}
+
+//------------------------------------------------------------------------------
+// One step of the world-frame gravity part of W (lifted coordinates):
+//   g_p <- A (g_p + dt g_v) + Gamma_p gamma dt^2
+//   g_v <- A g_v + Gamma_v gamma dt
+// with A = Exp(-Omega dt). For constant gamma this gives the W of
+// predictRotating() over the whole interval.
+//------------------------------------------------------------------------------
+template <typename Bias>
+void PreintegrationBaseT<Bias>::accumulateGravity(const GravityStep& step,
+                                                  double dt) {
+  if (!nominalStart_) return;
+  const Vector3& gamma = step.first;
+  const Vector3 omega = p().omegaCoriolis.value_or(Vector3::Zero());
+  const so3::DexpFunctor earthRotation(-omega * dt);
+  const Matrix3 A = earthRotation.Rodrigues().left();
+  const Matrix3 gammaVelocity = earthRotation.Jacobian().left();
+  const Matrix3 gammaPosition = gammaVelocity - earthRotation.Gamma().left();
+  gravityP_ = A * (gravityP_ + dt * gravityV_) + gammaPosition * gamma * (dt * dt);
+  gravityV_ = A * gravityV_ + gammaVelocity * gamma * dt;
+  // Same recursion for the derivative with respect to xi.
+  gravityPJ_ = A * (gravityPJ_ + dt * gravityVJ_) +
+               gammaPosition * step.second * (dt * dt);
+  gravityVJ_ = A * gravityVJ_ + gammaVelocity * step.second * dt;
 }
 
 //------------------------------------------------------------------------------
@@ -135,6 +179,19 @@ NavState PreintegrationBaseT<Bias>::predict(const NavState& state_i,
   Vector9 biasCorrected =
       biasCorrectedDelta(bias_i, H2 ? &D_biasCorrected_bias : nullptr);
 
+  // Rotating navigation frame (omegaCoriolis set, e.g. ECEF), or gravity
+  // along the nominal path.
+  const auto& omegaCoriolis = p().omegaCoriolis;
+  const bool rotating = omegaCoriolis && !omegaCoriolis->isZero(0.0);
+  if (rotating || gravityAlongPath()) {
+    Matrix9 D_predict_biasCorrected;
+    const NavState state_j = predictRotating(
+        state_i, biasCorrected, omegaCoriolis.value_or(Vector3::Zero()), H1,
+        H2 ? &D_predict_biasCorrected : nullptr);
+    if (H2) *H2 = D_predict_biasCorrected * D_biasCorrected_bias;
+    return state_j;
+  }
+
   // Correct the preintegrated delta for the initial velocity and gravity.
   // This reproduces the (now deprecation-gated) NavState::correctPIM verbatim
   // using only public NavState API, so it is mathematically identical to the
@@ -146,7 +203,6 @@ NavState PreintegrationBaseT<Bias>::predict(const NavState& state_i,
   const Rot3 nRb = state_i.attitude();
   const Velocity3 n_v = state_i.velocity();  // derivative wrt state is Ri
   const Vector3& n_gravity = p().n_gravity;
-  const auto& omegaCoriolis = p().omegaCoriolis;
 
   Vector9 xi;
   Matrix3 D_dP_Ri1, D_dP_Ri2, D_dP_nv, D_dV_Ri;
@@ -159,14 +215,6 @@ NavState PreintegrationBaseT<Bias>::predict(const NavState& state_i,
       NavState::dV(biasCorrected) +
       dt * nRb.unrotate(n_gravity, H1 ? &D_dV_Ri : nullptr);
 
-  // The rotating-frame (Coriolis) term relied on NavState::coriolis(), which is
-  // deprecation-gated in 4.3.0. The sim runs in an inertial frame
-  // (omegaCoriolis unset); fail loudly rather than silently drop it.
-  if (omegaCoriolis && !omegaCoriolis->isZero(0.0)) {
-    throw std::runtime_error(
-        "PreintegrationBaseT::predict: omegaCoriolis (rotating-frame dynamics) "
-        "is not supported in the Gauss-Markov NavState path (inertial only).");
-  }
   Matrix9 D_delta_state;
   if (H1) {
     D_delta_state.setZero();
@@ -183,6 +231,107 @@ NavState PreintegrationBaseT<Bias>::predict(const NavState& state_i,
   if (H1) *H1 = D_predict_state + D_predict_delta * D_delta_state;
   if (H2) *H2 = D_predict_delta * D_biasCorrected_bias;
   return state_j;
+}
+
+//------------------------------------------------------------------------------
+// Prediction in a frame that rotates at the constant rate Omega (Brossard's
+// rotating-Earth form). NavState's own PIMPredictionRotating is private, so
+// this repeats it with the public NavState API:
+//
+//   X_j = P( W * phi_dt(L(X_i)) * U )
+//
+//   U    = (Exp(dR), dP, dV)          — the bias-corrected PIM
+//   L(X) = (R, p, v + Omega x p)      — lift to transported velocity
+//   P(Y) = (R, p, v - Omega x p)      — project back to frame velocity
+//   W    = (A, Gamma_p g dt^2, Gamma_v g dt),  A = Exp(-Omega dt).
+// Tangent order is NavState's [dR, dP, dV]. n_gravity must be the
+// gravitation only; L and P give the centrifugal term.
+//------------------------------------------------------------------------------
+template <typename Bias>
+NavState PreintegrationBaseT<Bias>::predictRotating(
+    const NavState& state_i, const Vector9& pim, const Vector3& omega,
+    OptionalJacobian<9, 9> H1, OptionalJacobian<9, 9> H2) const {
+  const double dt = deltaTij_;
+  const Matrix3 omegaCross = skewSymmetric(omega);
+
+  // U and its Jacobian with respect to the PIM vector.
+  Matrix3 D_deltaR_dR;
+  const Rot3 deltaR =
+      Rot3::Expmap(NavState::dR(pim), H2 ? &D_deltaR_dR : nullptr);
+  const NavState U(deltaR, Point3(NavState::dP(pim)),
+                   Velocity3(NavState::dV(pim)));
+
+  // W: Earth rotation over dt plus gravity (constant n_gravity, or the
+  // gravity accumulated along the nominal path).
+  const so3::DexpFunctor earthRotation(-omega * dt);
+  const Rot3 A(earthRotation.Rodrigues().left());
+  Vector3 W_p = gravityP_, W_v = gravityV_;
+  if (!gravityAlongPath()) {
+    const Matrix3 gammaVelocity = earthRotation.Jacobian().left();
+    const Matrix3 gammaPosition = gammaVelocity - earthRotation.Gamma().left();
+    const Vector3& g = p().n_gravity;
+    W_p = gammaPosition * g * (dt * dt);
+    W_v = gammaVelocity * g * dt;
+  }
+  // First-order coupling to X_i: W += dW/dxi * xi, xi = Local(X_nom, X_i).
+  // Body perturbation of W: dP = A^T dW_p, dV = A^T dW_v.
+  const bool coupled = gravityAlongPath() && gravityGradient_;
+  Matrix9 D_W_X;
+  if (coupled) {
+    Matrix9 D_xi_X;
+    const Vector9 xi =
+        nominalStart_->localCoordinates(state_i, {}, H1 ? &D_xi_X : nullptr);
+    W_p += gravityPJ_ * xi;
+    W_v += gravityVJ_ * xi;
+    if (H1) {
+      Matrix9 D_W_xi = Matrix9::Zero();
+      D_W_xi.block<3, 9>(3, 0) = A.transpose() * gravityPJ_;
+      D_W_xi.block<3, 9>(6, 0) = A.transpose() * gravityVJ_;
+      D_W_X = D_W_xi * D_xi_X;
+    }
+  }
+  const NavState W(A, Point3(W_p), Velocity3(W_v));
+
+  // L(X_i). Body perturbation: dV_L = dV + R^T [Omega]x R dP.
+  const Matrix3 Ri = state_i.R();
+  const NavState L(state_i.attitude(), state_i.position(),
+                   Velocity3(state_i.velocity() +
+                             omegaCross * state_i.position()));
+  Matrix9 D_L_X = I_9x9;
+  D_L_X.block<3, 3>(6, 3) = Ri.transpose() * omegaCross * Ri;
+
+  // phi_dt(L) = (R, p + dt v, v). Body perturbation: dP += dt dV.
+  const NavState Phi(L.attitude(), Point3(L.position() + dt * L.velocity()),
+                     L.velocity());
+  Matrix9 D_Phi_L = I_9x9;
+  D_Phi_L.block<3, 3>(3, 6) = dt * I_3x3;
+
+  // Y = W * (Phi * U).
+  Matrix9 D_PhiU_Phi, D_PhiU_U, D_Y_W, D_Y_PhiU;
+  const NavState PhiU = Phi.compose(U, H1 ? &D_PhiU_Phi : nullptr,
+                                    H2 ? &D_PhiU_U : nullptr);
+  const NavState Y = W.compose(PhiU, (coupled && H1) ? &D_Y_W : nullptr,
+                               (H1 || H2) ? &D_Y_PhiU : nullptr);
+
+  // P(Y). Body perturbation: dV_P = dV - R^T [Omega]x R dP.
+  const Matrix3 Rj = Y.R();
+  Matrix9 D_P_Y = I_9x9;
+  D_P_Y.block<3, 3>(6, 3) = -Rj.transpose() * omegaCross * Rj;
+
+  if (H1) {
+    *H1 = D_P_Y * D_Y_PhiU * D_PhiU_Phi * D_Phi_L * D_L_X;
+    if (coupled) *H1 += D_P_Y * D_Y_W * D_W_X;
+  }
+  if (H2) {
+    const Matrix3 deltaRt = deltaR.transpose();
+    Matrix9 D_U_pim = Matrix9::Zero();
+    D_U_pim.block<3, 3>(0, 0) = D_deltaR_dR;
+    D_U_pim.block<3, 3>(3, 3) = deltaRt;
+    D_U_pim.block<3, 3>(6, 6) = deltaRt;
+    *H2 = D_P_Y * D_Y_PhiU * D_PhiU_U * D_U_pim;
+  }
+  return NavState(Y.attitude(), Y.position(),
+                  Velocity3(Y.velocity() - omegaCross * Y.position()));
 }
 
 //------------------------------------------------------------------------------
