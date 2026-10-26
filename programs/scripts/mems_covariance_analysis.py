@@ -14,7 +14,14 @@ The 95 % band for the mean NEES of R runs at one time is chi2(3R)/R; a
 window average has a narrower band, but its samples are correlated in time.
 Also: RMS yaw error and RMS yaw sigma, and figures (NEES and yaw over time).
 
+State RMSE over the full flight and all runs (rmse_summary.tsv), for each
+(initial attitude sigma, lag, filter): attitude [deg], velocity [m/s],
+position [m], accelerometer bias [mg] and gyro bias [deg/h] (norm over the
+axes). With --latex-dir, one LaTeX table for each initial attitude sigma:
+<tag>_rmse_att<sigma>.tex.
+
 Usage: mems_covariance_analysis.py <manifest.tsv> --out-dir DIR
+           [--windows 0-60,60-120,...] [--latex-dir DIR] [--tag TAG]
 """
 import argparse
 import os
@@ -33,7 +40,19 @@ BLOCKS = OrderedDict([
     ("Pos", ["pos_err_n", "pos_err_e", "pos_err_d"]),
 ])
 UPPER = ["00", "01", "02", "11", "12", "22"]
-WINDOWS = [(0, 60), (60, 120), (120, 300), (300, 1800)]
+WINDOWS = [(0, 60), (60, 120), (120, 300), (300, 1800)]  # default: 30 min flight
+RMSE_BLOCKS = OrderedDict([
+    ("Att", (["att_err_roll", "att_err_pitch", "att_err_yaw"], np.degrees(1.0))),
+    ("Vel", (["vel_err_n", "vel_err_e", "vel_err_d"], 1.0)),
+    ("Pos", (["pos_err_n", "pos_err_e", "pos_err_d"], 1.0)),
+    ("AccB", (["acc_bias_err_x", "acc_bias_err_y", "acc_bias_err_z"],
+              1000.0 / 9.81)),
+    ("GyrB", (["gyro_bias_err_x", "gyro_bias_err_y", "gyro_bias_err_z"],
+              np.degrees(1.0) * 3600.0)),
+])
+RMSE_HEAD = {"Att": "Att.\\ [deg]", "Vel": "Vel.\\ [m/s]", "Pos": "Pos.\\ [m]",
+             "AccB": "Acc.\\ bias [mg]", "GyrB": "Gyro bias [deg/h]"}
+INIT_TEXT = {"2,2,90": "unknown heading", "2,2,2": "known heading"}
 STYLE = {("SE3", "cb"): ("tab:blue", "-"), ("SE23", "cb"): ("tab:blue", ":"),
          ("SE3", "gm"): ("tab:red", "-"), ("SE23", "gm"): ("tab:red", ":")}
 LABEL = {"SE3": "SE(3)", "SE23": r"SE$_2$(3)"}
@@ -54,7 +73,15 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("manifest")
     ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--windows", default=None,
+                    help="time windows a-b,c-d,... [s] (default: 30 min flight)")
+    ap.add_argument("--latex-dir", default=None)
+    ap.add_argument("--tag", default="mems_short")
     args = ap.parse_args()
+    global WINDOWS
+    if args.windows:
+        WINDOWS = [tuple(int(x) for x in w.split("-"))
+                   for w in args.windows.split(",")]
     fig_dir = os.path.join(args.out_dir, "figures")
     os.makedirs(fig_dir, exist_ok=True)
 
@@ -62,11 +89,17 @@ def main():
                     names=["lag", "init", "pose", "bias", "run", "csv"])
     lags = sorted(m.lag.unique(), key=float)
     rows = []
+    rmse_rows = []
     series = {}  # (init, lag, pose, bias) -> dict of time series
     for (init, lag, pose, bias), g in m.groupby(["init", "lag", "pose", "bias"]):
         dfs = [pd.read_csv(c) for c in g.csv]
         t = dfs[0]["t"].to_numpy()
         R = len(dfs)
+        rr = dict(init=init, lag=float(lag), pose=pose, bias=bias, runs=R)
+        for blk, (cols, scale) in RMSE_BLOCKS.items():
+            rr[blk] = scale * np.sqrt(np.mean([(d[cols].to_numpy() ** 2).sum(1).mean()
+                                               for d in dfs]))
+        rmse_rows.append(rr)
         ser = {"t": t}
         for blk in BLOCKS:
             nees = np.zeros((R, len(t)))
@@ -107,6 +140,11 @@ def main():
     res = pd.DataFrame(rows)
     res.to_csv(os.path.join(args.out_dir, "covariance_summary.tsv"), sep="\t",
                index=False)
+    rmse = pd.DataFrame(rmse_rows)
+    rmse.to_csv(os.path.join(args.out_dir, "rmse_summary.tsv"), sep="\t",
+                index=False, float_format="%.6g")
+    if args.latex_dir:
+        write_rmse_latex(rmse, lags, args.latex_dir, args.tag)
     R = next(iter(series.values()))["R"]
     lo, hi = chi2.ppf([0.025, 0.975], 3 * R) / R
     print(f"Mean NEES over {R} runs (expected 3; 95 % band at one time "
@@ -189,6 +227,41 @@ def main():
         plt.close(fig)
     print(f"\nTable: {os.path.join(args.out_dir, 'covariance_summary.tsv')}; "
           f"figures: {fig_dir}")
+
+
+def write_rmse_latex(rmse, lags, out_dir, tag):
+    """One LaTeX table for each initial attitude sigma: state RMSE over the
+    full flight and all runs; rows lag x filter."""
+    os.makedirs(out_dir, exist_ok=True)
+    for init in sorted(rmse.init.unique()):
+        sub = rmse[rmse.init == init]
+        R = int(sub.runs.max())
+        lines = [r"% Requires \usepackage{booktabs}.", r"\begin{table}[!t]",
+                 r"\renewcommand{\arraystretch}{1.15}",
+                 rf"\caption{{Sim 1 ({INIT_TEXT.get(init, init)}, initial "
+                 rf"attitude $\sigma$ = {init.replace(',', '/')} deg): state RMSE "
+                 rf"over the full flight, averaged over $N={R}$ Monte Carlo runs.}}",
+                 rf"\label{{tab:{tag}_rmse_att{init.replace(',', '_')}}}",
+                 r"\centering", r"\begin{tabular}{llccccc}", r"\toprule",
+                 "Lag & Filter & " + " & ".join(RMSE_HEAD[b] for b in RMSE_BLOCKS)
+                 + r" \\", r"\midrule"]
+        for i, lag in enumerate(lags):
+            if i:
+                lines.append(r"\midrule")
+            for pose in ("SE3", "SE23"):
+                for bias in ("cb", "gm"):
+                    s = sub[(sub.lag == float(lag)) & (sub.pose == pose) &
+                            (sub.bias == bias)]
+                    if s.empty:
+                        continue
+                    x = s.iloc[0]
+                    name = ("SE(3)" if pose == "SE3" else r"SE$_2$(3)") + "+" + bias.upper()
+                    cells = [f"{x[b]:.3g}" for b in RMSE_BLOCKS]
+                    lines.append(f"{lag} s & {name} & " + " & ".join(cells) + r" \\")
+        lines += [r"\bottomrule", r"\end{tabular}", r"\end{table}"]
+        path = os.path.join(out_dir, f"{tag}_rmse_att{init.replace(',', '_')}.tex")
+        with open(path, "w") as fh:
+            fh.write("\n".join(lines) + "\n")
 
 
 if __name__ == "__main__":
