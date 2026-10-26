@@ -5,8 +5,11 @@ Reads a TSV manifest (run, pose, bias, method, csv) written by
 run_longrange_matrix.sh and prints three Excel-pasteable blocks:
 
   # All     : 5-state RMSE over the full run
-  # Outage  : 5-state RMSE over the keyframes without GNSS (gnss == 0)
+  # Outage  : 5-state RMSE over the keyframes without GNSS (gnss == 0), and
+              the horizontal (PosH) and vertical (PosV) position RMSE
   # PosEnd  : position error norm [m] at the end of each outage
+  # PosEndH, PosEndV : horizontal and vertical position error [m] at the end
+              of each outage
 
 Each cell is the RMS over the Monte Carlo runs:
 RMSE(state) = sqrt(mean_runs mean_t sum_axes err^2). Units: Att [rad],
@@ -15,7 +18,9 @@ Pos [m], Vel [m/s], AccBias [m/s^2], GyrBias [rad/s].
 With --latex-dir DIR, it also writes LaTeX tables in the format of
 plot_3sigma.py (RMSE + % improvement over SE(3)+CB, attitude in deg, gyro
 bias in deg/s): longrange_<tag>_rmse_all.tex, longrange_<tag>_rmse_outage.tex
-and longrange_<tag>_pos_end.tex. The tag (for example fog_obs) is also in the
+longrange_<tag>_pos_end.tex and longrange_<tag>_pos_hv.tex (horizontal and
+vertical position error: RMSE over the outages and error at the end of each
+outage). The tag (for example fog_obs) is also in the
 table labels and captions, so tables of different cases can be in one
 document.
 
@@ -47,16 +52,22 @@ STATES = OrderedDict([
 
 
 def stats(csv):
-    """Mean squared error per state (all / outage) and outage-end errors."""
+    """Mean squared error per state (all / outage, with the horizontal PosH
+    and vertical PosV position in the outage) and the outage-end position
+    errors (norm, horizontal, vertical)."""
     df = pd.read_csv(csv)
     out = df["gnss"].to_numpy() == 0
     mse_all = {k: (df[c].to_numpy() ** 2).sum(1).mean() for k, c in STATES.items()}
     mse_out = {k: (df[c].to_numpy()[out] ** 2).sum(1).mean()
                for k, c in STATES.items()}
+    pos = df[STATES["Pos"]].to_numpy()
+    mse_out["PosH"] = (pos[out, :2] ** 2).sum(1).mean()
+    mse_out["PosV"] = (pos[out, 2] ** 2).mean()
     # Last keyframe of each outage: gnss goes 0 -> 1 at the next keyframe.
     ends = np.flatnonzero(out[:-1] & ~out[1:])
-    pos = df[STATES["Pos"]].to_numpy()
-    return mse_all, mse_out, np.linalg.norm(pos[ends], axis=1)
+    end = pos[ends]
+    return (mse_all, mse_out, np.linalg.norm(end, axis=1),
+            np.hypot(end[:, 0], end[:, 1]), np.abs(end[:, 2]))
 
 
 def latex_num(x):
@@ -73,7 +84,8 @@ def latex_num(x):
 # Caption text for each case-tag part
 CASE_TEXT = {"fog": "FOG IMU", "rlg": "RLG IMU",
              "nom": "nominal profile", "obs": "observable profile",
-             "single": "one IMU factor in each outage"}
+             "single": "one IMU factor in each outage",
+             "ecef": "ECEF frame"}
 
 
 def write_latex(rows, out_dir, tag):
@@ -131,7 +143,46 @@ def write_latex(rows, out_dir, tag):
         banner=banner)
     with open(os.path.join(out_dir, f"{pre}_pos_end.tex"), "w") as fh:
         fh.write(note + tex + "\n")
+
+    # Horizontal and vertical position error: RMSE over the outages and the
+    # error at the end of each outage (RMS over the runs).
+    hv = {}
+    for lbl, dfs in runs.items():
+        st = [stats_hv(d) for d in dfs]
+        rms_h = np.sqrt(np.mean([x[0] for x in st]))
+        rms_v = np.sqrt(np.mean([x[1] for x in st]))
+        end_h = np.sqrt((np.array([x[2][:n_out] for x in st]) ** 2).mean(0))
+        end_v = np.sqrt((np.array([x[3][:n_out] for x in st]) ** 2).mean(0))
+        hv[lbl] = [rms_h, rms_v] + [v for hv_pair in zip(end_h, end_v)
+                                    for v in hv_pair]
+    n_col = 2 + 2 * n_out
+    header = ["Method"] + ["Hor.", "Vert."] * (1 + n_out)
+    body = [" & ".join([p3.LATEX_COMBO[lbl]] + [f"{v:.2f}" for v in hv[lbl]])
+            + r" \\" for lbl in p3.RMSE_COLS if lbl in hv]
+    groups = ["RMSE in outages"] + [f"End of {d:.0f} s outage" for d in durs]
+    banner = [" & " + " & ".join(rf"\multicolumn{{2}}{{c}}{{{g}}}"
+                                 for g in groups) + r" \\",
+              " ".join(rf"\cmidrule(lr){{{2 + 2 * i}-{3 + 2 * i}}}"
+                       for i in range(len(groups)))]
+    tex = p3._latex_table(
+        f"Long-range {aid} flight ({case}): horizontal and vertical position "
+        "error [m], RMSE over the GNSS outages and error at the end of each "
+        "outage." + p3._mc_note(n_runs),
+        f"tab:{pre}_pos_hv", "l" + "c" * n_col, header, body, wide=True,
+        banner=banner)
+    with open(os.path.join(out_dir, f"{pre}_pos_hv.tex"), "w") as fh:
+        fh.write(note + tex + "\n")
     print(f"wrote LaTeX tables to {out_dir}", file=sys.stderr)
+
+
+def stats_hv(df):
+    """Horizontal and vertical position MSE over the outages, and the
+    horizontal and vertical error at the end of each outage."""
+    out = df["gnss"].to_numpy() == 0
+    pos = df[STATES["Pos"]].to_numpy()
+    ends = np.flatnonzero(out[:-1] & ~out[1:])
+    return ((pos[out, :2] ** 2).sum(1).mean(), (pos[out, 2] ** 2).mean(),
+            np.hypot(pos[ends, 0], pos[ends, 1]), np.abs(pos[ends, 2]))
 
 
 def stats_end(df):
@@ -170,21 +221,25 @@ def main():
             continue
         combos.setdefault((pose, bias, method), []).append(s)
 
-    blocks = OrderedDict([("All", []), ("Outage", []), ("PosEnd", [])])
+    blocks = OrderedDict([("All", []), ("Outage", []), ("PosEnd", []),
+                          ("PosEndH", []), ("PosEndV", [])])
+    keys = {"All": list(STATES), "Outage": list(STATES) + ["PosH", "PosV"]}
     n_end = 0
     for (pose, bias, method), runs in combos.items():
         label = [pose, bias.upper(), method, str(len(runs))]
         for name, i in (("All", 0), ("Outage", 1)):
             blocks[name].append(label + [
                 f"{np.sqrt(np.mean([r[i][k] for r in runs])):.{prec}e}"
-                for k in STATES])
-        ends = np.array([r[2] for r in runs])
-        n_end = max(n_end, ends.shape[1])
-        blocks["PosEnd"].append(label + [
-            f"{v:.{prec}f}" for v in np.sqrt((ends ** 2).mean(0))])
+                for k in keys[name]])
+        for name, i in (("PosEnd", 2), ("PosEndH", 3), ("PosEndV", 4)):
+            ends = np.array([r[i] for r in runs])
+            n_end = max(n_end, ends.shape[1])
+            blocks[name].append(label + [
+                f"{v:.{prec}f}" for v in np.sqrt((ends ** 2).mean(0))])
 
-    headers = {"All": list(STATES), "Outage": list(STATES),
-               "PosEnd": [f"Out{i + 1}" for i in range(n_end)]}
+    outs = [f"Out{i + 1}" for i in range(n_end)]
+    headers = {"All": keys["All"], "Outage": keys["Outage"],
+               "PosEnd": outs, "PosEndH": outs, "PosEndV": outs}
     for name, body in blocks.items():
         header = ["Pose", "Bias", "Method", "Runs"] + headers[name]
         w = [max(len(r[i]) for r in [header] + body) for i in range(len(header))]
