@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Sim 1 of the paper: take-off with a MEMS IMU (STIM300 class) in a flat
-# local NED frame (run_takeoff_mems_simulation.m: 60 s static, ground roll,
-# climb to 150 m, manoeuvres; 10 min; GNSS 1 Hz). {SE3,SE23} x {CB,GM} x
+# local NED frame (run_takeoff_mems_simulation.m: ground roll from rest at
+# t = 0, climb to 150 m, manoeuvres; 10 min; GNSS 1 Hz; no static phase). {SE3,SE23} x {CB,GM} x
 # smoother lags x unknown/known initial heading (prior 2/2/90 and 2/2/2 deg).
 #   1. generate MC_RUNS input CSVs in DATA_DIR,
 #   2. smooth and analyse them (run_mems_short.sh): results in ROOT/results
 #      (manifest, CSVs, covariance_summary.tsv/.txt, rmse_summary.tsv),
-#   3. paper files: LaTeX RMSE tables (full flight and the phases static
-#      0-60 s, takeoff 60-140 s, flight 140-600 s) in ROOT/paper/tables, figures (yaw
+#   3. paper files: LaTeX RMSE tables (full flight and the phases takeoff
+#      0-80 s, flight 80-600 s) in ROOT/paper/tables, figures (yaw
 #      error, attitude NEES, yaw convergence; plot_mems_heading_ml) in
 #      ROOT/paper/figures,
 #   4. delete the input CSVs (KEEP_INPUTS=1 keeps them).
@@ -36,8 +36,8 @@ run_takeoff_mems_simulation") 2>&1 | { grep -v "^Saved \|Warning: Directory" || 
 echo "=== sim1: smooth and analyse" >&2
 rm -rf "$ROOT/results"; mkdir -p "$ROOT/results"
 DATA_DIR="$DATA_DIR" OUT="$ROOT/results" RUNS="$MC_RUNS" LAGS="${LAGS:-2 5 10}" \
-  DATA_PREFIX=takeoff_mems TAG="$TAG" WINDOWS="0-60,60-140,140-300,300-600" \
-  PHASES="static:0-60,takeoff:60-140,flight:140-600" \
+  DATA_PREFIX=takeoff_mems TAG="$TAG" WINDOWS="0-20,20-80,80-300,300-600" \
+  PHASES="takeoff:0-80,flight:80-600" \
   TABLE_DIR="$ROOT/paper/tables" "$REPO/programs/scripts/run_mems_short.sh" >&2
 
 echo "=== sim1: figures" >&2
