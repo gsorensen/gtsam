@@ -18,6 +18,8 @@
 #            before each outage; manoeuvre_mode in the generator)
 #   AIDING   gnss (default, *_gnss data, GNSS sigma 1.5/3 m) | rtk (original
 #            RTK data sets). gnss adds _gnss to the case tag.
+#   FRAME    ned (default) | ecef: data of run_longrange_ecef_simulation.m
+#            (input tag suffix _ecef), smoothed with --frame ecef
 #   LAG      smoother lag [s] (default: the LongRangeFixedLagSmoother default)
 #   TAG_SUFFIX  added to the case tag in all output names (default none),
 #            for example _single (run_longrange_all.sh); in the result CSV
@@ -50,7 +52,10 @@ case "$PROFILE" in nominal) PTAG=nom ;; observable) PTAG=obs ;;
 AIDING="${AIDING:-gnss}"
 case "$AIDING" in gnss) ASUF="_gnss" ;; rtk) ASUF="" ;;
   *) echo "Unknown AIDING: $AIDING (expected gnss|rtk)" >&2; exit 1 ;; esac
-DTAG="${IMU}_${PTAG}${ASUF}"  # data tag (input file names)
+FRAME="${FRAME:-ned}"
+case "$FRAME" in ned) FSUF="" ;; ecef) FSUF="_ecef" ;;
+  *) echo "Unknown FRAME: $FRAME (expected ned|ecef)" >&2; exit 1 ;; esac
+DTAG="${IMU}_${PTAG}${ASUF}${FSUF}"  # data tag (input file names)
 TAG="${DTAG}${TAG_SUFFIX:-}"  # case tag (output names)
 DATA_DIR="${DATA_DIR:-/Users/ghms/ws/ntnu/parnav_ins_simulator/data}"
 if [[ -z "${MC_RUNS:-}" ]]; then
@@ -92,13 +97,13 @@ for r in $(seq 1 "$MC_RUNS"); do
     # shellcheck disable=SC2086
     "$BIN" --imu "$IMU" --profile "$PROFILE" --data-dir "$DATA_DIR" --run "$r" \
       --preint "$preint" --bias "$bias" $extra \
-      --aiding-source "$AIDING" ${LAG:+--lag "$LAG"} \
+      --aiding-source "$AIDING" --frame "$FRAME" ${LAG:+--lag "$LAG"} \
       --init-from-truth --output-dir "$OUT/" --output-suffix "${TAG_SUFFIX:-}$sfx" > "$log" 2>&1 \
       || echo "FAIL: run $run $pose $bias $label (see $log)" >&2 &
     csv="$OUT/longrange_${DTAG}_${bias}${s23}${TAG_SUFFIX:-}${sfx}.csv"
     printf '%s\t%s\t%s\t%s\t%s\n' "$run" "$pose" "$bias" "$label" "$csv" >> "$MANIFEST"
     [[ "$r" = 1 ]] && printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
-      "LongRange_$PTAG$ASUF${TAG_SUFFIX:-}" "$IMU" "$pose" "$bias" "$label" "$csv" >> "$PLOT_MANIFEST"
+      "LongRange_$PTAG$ASUF$FSUF${TAG_SUFFIX:-}" "$IMU" "$pose" "$bias" "$label" "$csv" >> "$PLOT_MANIFEST"
   done
   wait
 done
