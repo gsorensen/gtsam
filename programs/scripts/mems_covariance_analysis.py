@@ -14,14 +14,16 @@ The 95 % band for the mean NEES of R runs at one time is chi2(3R)/R; a
 window average has a narrower band, but its samples are correlated in time.
 Also: RMS yaw error and RMS yaw sigma, and figures (NEES and yaw over time).
 
-State RMSE over the full flight and all runs (rmse_summary.tsv), for each
-(initial attitude sigma, lag, filter): attitude [deg], velocity [m/s],
-position [m], accelerometer bias [mg] and gyro bias [deg/h] (norm over the
-axes). With --latex-dir, one LaTeX table for each initial attitude sigma:
-<tag>_rmse_att<sigma>.tex.
+State RMSE over all runs (rmse_summary.tsv), for each (initial attitude
+sigma, lag, filter) and for the full flight and each phase (--phases):
+attitude [deg], velocity [m/s], position [m], accelerometer bias [mg] and
+gyro bias [deg/h] (norm over the axes). With --latex-dir, one LaTeX table
+for each initial attitude sigma and phase: <tag>_rmse_att<sigma>_<phase>.tex
+(phase "full" for the full flight).
 
 Usage: mems_covariance_analysis.py <manifest.tsv> --out-dir DIR
-           [--windows 0-60,60-120,...] [--latex-dir DIR] [--tag TAG]
+           [--windows 0-60,60-120,...] [--phases name:a-b,...]
+           [--latex-dir DIR] [--tag TAG]
 """
 import argparse
 import os
@@ -76,8 +78,16 @@ def main():
     ap.add_argument("--windows", default=None,
                     help="time windows a-b,c-d,... [s] (default: 30 min flight)")
     ap.add_argument("--latex-dir", default=None)
+    ap.add_argument("--phases", default=None,
+                    help="RMSE phases name:a-b,... [s] (default: full flight only)")
     ap.add_argument("--tag", default="mems_short")
     args = ap.parse_args()
+    phases = [("full", -np.inf, np.inf)]
+    if args.phases:
+        for p in args.phases.split(","):
+            name, w = p.split(":")
+            a, b = (float(x) for x in w.split("-"))
+            phases.append((name, a, b))
     global WINDOWS
     if args.windows:
         WINDOWS = [tuple(int(x) for x in w.split("-"))
@@ -95,11 +105,14 @@ def main():
         dfs = [pd.read_csv(c) for c in g.csv]
         t = dfs[0]["t"].to_numpy()
         R = len(dfs)
-        rr = dict(init=init, lag=float(lag), pose=pose, bias=bias, runs=R)
-        for blk, (cols, scale) in RMSE_BLOCKS.items():
-            rr[blk] = scale * np.sqrt(np.mean([(d[cols].to_numpy() ** 2).sum(1).mean()
-                                               for d in dfs]))
-        rmse_rows.append(rr)
+        for name, a, b in phases:
+            w = (t >= a) & (t < b)
+            rr = dict(init=init, lag=float(lag), pose=pose, bias=bias, runs=R,
+                      phase=name, t0=a, t1=b)
+            for blk, (cols, scale) in RMSE_BLOCKS.items():
+                rr[blk] = scale * np.sqrt(np.mean(
+                    [(d[cols].to_numpy()[w] ** 2).sum(1).mean() for d in dfs]))
+            rmse_rows.append(rr)
         ser = {"t": t}
         for blk in BLOCKS:
             nees = np.zeros((R, len(t)))
@@ -230,18 +243,20 @@ def main():
 
 
 def write_rmse_latex(rmse, lags, out_dir, tag):
-    """One LaTeX table for each initial attitude sigma: state RMSE over the
-    full flight and all runs; rows lag x filter."""
+    """One LaTeX table for each initial attitude sigma and phase: state RMSE
+    over all runs; rows lag x filter."""
     os.makedirs(out_dir, exist_ok=True)
-    for init in sorted(rmse.init.unique()):
-        sub = rmse[rmse.init == init]
+    for (init, phase), sub in rmse.groupby(["init", "phase"], sort=False):
         R = int(sub.runs.max())
+        t0, t1 = sub.t0.iloc[0], sub.t1.iloc[0]
+        span = ("the full flight" if phase == "full"
+                else f"the {phase} phase ({t0:.0f}--{t1:.0f} s)")
         lines = [r"% Requires \usepackage{booktabs}.", r"\begin{table}[!t]",
                  r"\renewcommand{\arraystretch}{1.15}",
                  rf"\caption{{Sim 1 ({INIT_TEXT.get(init, init)}, initial "
                  rf"attitude $\sigma$ = {init.replace(',', '/')} deg): state RMSE "
-                 rf"over the full flight, averaged over $N={R}$ Monte Carlo runs.}}",
-                 rf"\label{{tab:{tag}_rmse_att{init.replace(',', '_')}}}",
+                 rf"over {span}, averaged over $N={R}$ Monte Carlo runs.}}",
+                 rf"\label{{tab:{tag}_rmse_att{init.replace(',', '_')}_{phase}}}",
                  r"\centering", r"\begin{tabular}{llccccc}", r"\toprule",
                  "Lag & Filter & " + " & ".join(RMSE_HEAD[b] for b in RMSE_BLOCKS)
                  + r" \\", r"\midrule"]
@@ -259,7 +274,8 @@ def write_rmse_latex(rmse, lags, out_dir, tag):
                     cells = [f"{x[b]:.3g}" for b in RMSE_BLOCKS]
                     lines.append(f"{lag} s & {name} & " + " & ".join(cells) + r" \\")
         lines += [r"\bottomrule", r"\end{tabular}", r"\end{table}"]
-        path = os.path.join(out_dir, f"{tag}_rmse_att{init.replace(',', '_')}.tex")
+        path = os.path.join(out_dir,
+                            f"{tag}_rmse_att{init.replace(',', '_')}_{phase}.tex")
         with open(path, "w") as fh:
             fh.write("\n".join(lines) + "\n")
 

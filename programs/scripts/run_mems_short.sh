@@ -16,6 +16,7 @@
 #             run_takeoff_mems_simulation.m)
 #   TAG       output name tag (default mems_short)
 #   WINDOWS   analysis time windows a-b,c-d,... [s] (default: 30 min flight)
+#   PHASES    RMSE phases name:a-b,... [s] (default: full flight only)
 #   TABLE_DIR LaTeX RMSE tables (default: none)
 set -euo pipefail
 
@@ -71,4 +72,5 @@ done
 
 python "$REPO/programs/scripts/mems_covariance_analysis.py" "$MANIFEST" \
   --out-dir "$OUT" --tag "$TAG" ${WINDOWS:+--windows "$WINDOWS"} \
+  ${PHASES:+--phases "$PHASES"} \
   ${TABLE_DIR:+--latex-dir "$TABLE_DIR"} | tee "$OUT/covariance_summary.txt"
