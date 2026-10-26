@@ -12,8 +12,11 @@
 
 #include <gtsam/base/numericalDerivative.h>
 #include <gtsam/navigation/CombinedImuFactor2.h>
+#include <gtsam/navigation/CombinedImuFactorGM.h>
 
 #include <CppUnitLite/TestHarness.h>
+
+#include <random>
 
 #include "imuFactorTesting.h"
 
@@ -222,6 +225,109 @@ TEST(CombinedImuFactor2, CovarianceLayout) {
   const double trRho = M.block<3, 3>(6, 6).trace();
   const double trBg = M.block<3, 3>(12, 12).trace();
   EXPECT(trRho > trBg);
+}
+
+/* ************************************************************************* */
+// Monte Carlo consistency of the factor noise model over a 30 s interval with
+// IMU noise and a bias random walk: the mean of r^T Sigma^-1 r over the runs
+// must be close to 15 (it was ~80 when the pose-bias cross-covariances had
+// the wrong sign). Both combined factors, ConstantBias.
+namespace {
+template <class MakePim, class Residual>
+double meanNees(MakePim makePim, Residual residual) {
+  const double dt = 0.01, sv = 3e-4, sq = 1.5e-6, sba = 8e-5, sbg = 2e-8;
+  const int N = 3000, M = 200;
+  std::mt19937 gen(7);
+  std::normal_distribution<double> nd;
+  auto rn = [&]() { return Vector3(nd(gen), nd(gen), nd(gen)); };
+  auto measured = [](int k, Vector3& f, Vector3& w) {
+    const double t = 0.01 * k;
+    w = Vector3(0.01 * std::sin(0.05 * t), 0.005, 0.02);
+    f = Vector3(0.3 * std::sin(0.02 * t), 1.2, -9.81);
+  };
+  auto clean = makePim(sv, sq, sba, sbg);
+  for (int k = 0; k < N; ++k) {
+    Vector3 f, w;
+    measured(k, f, w);
+    clean.integrateMeasurement(f, w, dt);
+  }
+  double nees = 0;
+  for (int m = 0; m < M; ++m) {
+    auto pim = makePim(sv, sq, sba, sbg);
+    Vector3 ba = Vector3::Zero(), bg = Vector3::Zero();
+    for (int k = 0; k < N; ++k) {
+      Vector3 f, w;
+      measured(k, f, w);
+      pim.integrateMeasurement(f + ba + sv / std::sqrt(dt) * rn(),
+                               w + bg + sq / std::sqrt(dt) * rn(), dt);
+      ba += sba * std::sqrt(dt) * rn();
+      bg += sbg * std::sqrt(dt) * rn();
+    }
+    nees += residual(clean, pim, imuBias::ConstantBias(ba, bg));
+  }
+  return nees / M;
+}
+
+template <class P>
+std::shared_ptr<P> mcParams(double sv, double sq, double sba, double sbg) {
+  auto p = P::MakeSharedD(9.81);
+  p->accelerometerCovariance = sv * sv * I_3x3;
+  p->gyroscopeCovariance = sq * sq * I_3x3;
+  p->integrationCovariance = 1e-10 * I_3x3;
+  p->biasAccCovariance = sba * sba * I_3x3;
+  p->biasOmegaCovariance = sbg * sbg * I_3x3;
+  return p;
+}
+}  // namespace
+
+TEST(CombinedImuFactor2, MonteCarloResidualConsistency) {
+  using CB = imuBias::ConstantBias;
+  using Params = PreintegrationCombinedParamsT<CB>;
+  const Se23 xi(Rot3::Ypr(0.3, 0.02, -0.01), Vector3(60, 0, 0),
+                Point3(0, 0, -1000));
+  auto makePim = [](double sv, double sq, double sba, double sbg) {
+    return PIM_CB(mcParams<Params>(sv, sq, sba, sbg), CB(),
+                  Eigen::Matrix<double, 15, 15>::Zero(),
+                  SE23IncrementModel::ConstantBodyImu);
+  };
+  auto residual = [&xi](const PIM_CB& clean, const PIM_CB& pim, const CB& bj) {
+    Values v;
+    v.insert(0, xi);
+    v.insert(1, clean.predict(xi, CB()));
+    v.insert(2, CB());
+    v.insert(3, bj);
+    const Factor_CB factor(0, 1, 2, 3, pim);
+    return 2.0 * factor.error(v);
+  };
+  const double nees = meanNees(makePim, residual);
+  EXPECT(nees > 12.0 && nees < 18.0);
+}
+
+TEST(CombinedImuFactorGM, MonteCarloResidualConsistency) {
+  using CB = imuBias::ConstantBias;
+  using Params = PreintegrationCombinedParamsT<CB>;
+  using PIM = PreintegratedCombinedMeasurementsGMT<ManifoldPreintegrationT<CB>, CB>;
+  using Factor = CombinedImuFactorGMT<PIM, CB>;
+  const NavState xi(Rot3::Ypr(0.3, 0.02, -0.01), Point3(0, 0, -1000),
+                    Velocity3(60, 0, 0));
+  auto makePim = [](double sv, double sq, double sba, double sbg) {
+    return PIM(mcParams<Params>(sv, sq, sba, sbg), CB(),
+               Eigen::Matrix<double, 15, 15>::Zero(), false);
+  };
+  auto residual = [&xi](const PIM& clean, const PIM& pim, const CB& bj) {
+    const NavState xj = clean.predict(xi, CB());
+    Values v;
+    v.insert(0, xi.pose());
+    v.insert(1, xi.v());
+    v.insert(2, xj.pose());
+    v.insert(3, xj.v());
+    v.insert(4, CB());
+    v.insert(5, bj);
+    const Factor factor(0, 1, 2, 3, 4, 5, pim);
+    return 2.0 * factor.error(v);
+  };
+  const double nees = meanNees(makePim, residual);
+  EXPECT(nees > 12.0 && nees < 18.0);
 }
 
 /* ************************************************************************* */

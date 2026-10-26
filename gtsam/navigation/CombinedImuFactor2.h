@@ -100,6 +100,18 @@ class GTSAM_EXPORT PreintegratedCombinedMeasurements2T
   /// Return preintegrated measurement covariance.
   Matrix preintMeasCov() const { return preintMeasCov_; }
 
+  /**
+   * Covariance of the factor residual [r_SE23, b_j - F b_i]:
+   * J * preintMeasCov() * J^T with J = diag(I_9, -I_6). The bias rows of
+   * preintMeasCov() have the opposite sign to the bias residual, so the
+   * pose-bias cross-covariances change sign (as in CombinedImuFactor).
+   */
+  Matrix residualCovariance() const {
+    Eigen::Matrix<double, 15, 15> J = Eigen::Matrix<double, 15, 15>::Identity();
+    J.bottomRightCorner<6, 6>() = -I_6x6;
+    return J * preintMeasCov_ * J.transpose();
+  }
+
   /// @}
   /// @name Testable
   /// @{
@@ -284,7 +296,7 @@ class GTSAM_EXPORT CombinedImuFactor2T
   CombinedImuFactor2T(Key state_i, Key state_j, Key bias_i, Key bias_j,
                       const PIM& preintegratedMeasurements)
       : Base(noiseModel::Gaussian::Covariance(
-                 preintegratedMeasurements.preintMeasCov()),
+                 preintegratedMeasurements.residualCovariance()),
              state_i, state_j, bias_i, bias_j),
         pim_(preintegratedMeasurements) {}
 
