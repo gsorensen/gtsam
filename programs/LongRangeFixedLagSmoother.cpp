@@ -16,6 +16,14 @@
  *                true  -> SE_2(3) CombinedImuFactor2 on (ExtendedPose3, BIAS)
  *
  * Output CSVs get an `_se23` suffix when UseSE23 is true.
+ *
+ * --frame ecef reads the data of run_longrange_ecef_simulation.m (ECEF,
+ * rotating WGS-84 Earth). The preintegration then uses the rotating-frame
+ * prediction (omegaCoriolis = Earth rate) and the gravitation along the
+ * nominal path predicted from the last keyframe (setGravityAlongPath), with
+ * its first-order coupling to the keyframe state through the gravity
+ * gradient, so one IMU factor can span a long outage. The logged errors and 3-sigma
+ * bounds are in the local NED frame at the true position.
  */
 
 #include <gtsam/base/Matrix.h>
@@ -102,23 +110,84 @@ inline const char* grade_name(ImuGrade g) {
        : g == ImuGrade::MEMS ? "mems" : "consumer";
 }
 
-/// Case tag <grade>_<nom|obs>[_gnss], used in the input and output file
-/// names (no suffix for RTK, the original data sets).
-inline std::string case_tag(ImuGrade grade, bool observable, bool rtk) {
+/// Case tag <grade>_<nom|obs>[_gnss][_ecef], used in the input and output
+/// file names (no suffix for RTK, the original data sets).
+inline std::string case_tag(ImuGrade grade, bool observable, bool rtk,
+                            bool ecef) {
   return std::string(grade_name(grade)) + (observable ? "_obs" : "_nom") +
-         (rtk ? "" : "_gnss");
+         (rtk ? "" : "_gnss") + (ecef ? "_ecef" : "");
 }
+
+// ============================================================================
+// WGS-84 Earth model for --frame ecef (same as run_longrange_ecef_simulation.m)
+// ============================================================================
+
+namespace ecef {
+
+/// Earth rate in ECEF [rad/s].
+const gtsam::Vector3 omega_ie(0.0, 0.0, 7.292115e-5);
+
+constexpr double a = 6378137.0;
+constexpr double f = 1.0 / 298.257223563;
+constexpr double e2 = f * (2.0 - f);
+constexpr double GM = 3.986004418e14;
+constexpr double J2 = 1.08263e-3;
+
+/// Rotation from the local NED frame at r to ECEF.
+inline gtsam::Rot3 nedToEcef(const gtsam::Point3& r) {
+  const double lon = std::atan2(r.y(), r.x());
+  const double rho = std::hypot(r.x(), r.y());
+  double lat = std::atan2(r.z(), rho * (1.0 - e2));
+  for (int i = 0; i < 5; ++i) {
+    const double N = a / std::sqrt(1.0 - e2 * std::sin(lat) * std::sin(lat));
+    const double h = rho / std::cos(lat) - N;
+    lat = std::atan2(r.z(), rho * (1.0 - e2 * N / (N + h)));
+  }
+  const double sl = std::sin(lat), cl = std::cos(lat);
+  const double so = std::sin(lon), co = std::cos(lon);
+  gtsam::Matrix3 C;
+  C << -sl * co, -so, -cl * co,  //
+      -sl * so, co, -cl * so,    //
+      cl, 0.0, -sl;
+  return gtsam::Rot3(C);
+}
+
+/// Gravitation (GM and J2) in ECEF [m/s^2], without the centrifugal term:
+/// the rotating-frame prediction adds it.
+inline gtsam::Vector3 gravitation(const gtsam::Point3& r) {
+  const double rn = r.norm();
+  const double z2 = (r.z() / rn) * (r.z() / rn);
+  const double k = 1.5 * J2 * (a / rn) * (a / rn);
+  return -GM / (rn * rn * rn) *
+         gtsam::Vector3(r.x() * (1.0 + k * (1.0 - 5.0 * z2)),
+                        r.y() * (1.0 + k * (1.0 - 5.0 * z2)),
+                        r.z() * (1.0 + k * (3.0 - 5.0 * z2)));
+}
+
+/// Gravity gradient d(gravitation)/dr [1/s^2], by central differences with a
+/// 1 m step (truncation ~ g/R^3 * 1 m^2, rounding ~ 1e-15 1/s^2).
+inline gtsam::Matrix3 gravitationGradient(const gtsam::Point3& r) {
+  gtsam::Matrix3 G;
+  for (int i = 0; i < 3; ++i) {
+    const gtsam::Vector3 e = gtsam::Vector3::Unit(i);
+    G.col(i) = 0.5 * (gravitation(r + e) - gravitation(r - e));
+  }
+  return G;
+}
+
+}  // namespace ecef
 
 /// Build the long-range input CSV name. Mirrors run_longrange_simulation.m:
 /// longrange_<grade>_<nom|obs>[_gnss]_<run>_100Hz[_noisy][_biased]_aided_at_<hz>Hz_cpp.csv
 /// (obs = manoeuvre_mode 'observable').
 inline std::string build_input_file(const std::string& data_dir,
                                     ImuGrade grade, bool observable, bool rtk,
-                                    bool with_noise, bool with_bias,
+                                    bool ecef, bool with_noise, bool with_bias,
                                     int aiding_hz, int run) {
   char run_str[8];
   snprintf(run_str, sizeof(run_str), "%02d", run);
-  std::string f = data_dir + "longrange_" + case_tag(grade, observable, rtk) +
+  std::string f = data_dir + "longrange_" +
+                  case_tag(grade, observable, rtk, ecef) +
                   "_" + run_str + "_100Hz";
   if (with_noise) f += "_noisy";
   if (with_bias) f += "_biased";
@@ -164,6 +233,10 @@ struct Options {
   std::string tag;        // --tag: replaces <grade>_<nom|obs> in output names
   bool full_cov = false;  // --full-cov: append the full 3x3 covariances
   double smoother_lag = default_smoother_lag;  // --lag [s]
+  bool ecef = false;  // --frame ecef: ECEF data, rotating-Earth model
+  // --outage-keyframes: a keyframe (without a GPS factor) at each aiding
+  // epoch in an outage, so no IMU factor spans an outage. Off by default.
+  bool outage_keyframes = false;
 };
 
 // ============================================================================
@@ -382,6 +455,7 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
   p->integrationCovariance = gtsam::I_3x3 * 1e-10;
   p->biasAccCovariance = gtsam::I_3x3 * sigma_b_acc * sigma_b_acc;
   p->biasOmegaCovariance = gtsam::I_3x3 * sigma_b_ars * sigma_b_ars;
+  if (opts.ecef) p->omegaCoriolis = ecef::omega_ie;
 
   // --- Initial state ---
   // Use the ground-truth state at t=0 when requested (typical for the
@@ -436,6 +510,16 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
   auto gnss_noise = gtsam::noiseModel::Diagonal::Sigmas(
       (gtsam::Vector(3) << opts.gnss_sigma_h, opts.gnss_sigma_h,
        opts.gnss_sigma_v).finished());
+  // ECEF: the NED sigmas rotated to ECEF at the measured position.
+  auto gnss_noise_at = [&](const gtsam::Point3& z) -> gtsam::SharedNoiseModel {
+    if (!opts.ecef) return gnss_noise;
+    const gtsam::Matrix3 C = ecef::nedToEcef(z).matrix();
+    const gtsam::Vector3 var(opts.gnss_sigma_h * opts.gnss_sigma_h,
+                             opts.gnss_sigma_h * opts.gnss_sigma_h,
+                             opts.gnss_sigma_v * opts.gnss_sigma_v);
+    return gtsam::noiseModel::Gaussian::Covariance(C * var.asDiagonal() *
+                                                   C.transpose());
+  };
 
   // --- Fixed-lag smoother setup ---
   gtsam::ISAM2Params isam_params;
@@ -508,6 +592,11 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
     }
   }();
   BIAS prev_bias_estimate = prior_bias;
+  // ECEF: gravitation along the path predicted from the last keyframe,
+  // coupled to the keyframe state through the gravity gradient.
+  if (opts.ecef)
+    preintegrated->setGravityAlongPath(prev_state, ecef::gravitation,
+                                       ecef::gravitationGradient);
 
   // IMU data
   Eigen::MatrixXd imu_f = sd.imu_f();
@@ -542,6 +631,20 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
   est_pos.push_back(p0);
   est_vel.push_back(v0);
   est_att.push_back(R0);
+
+  // ECEF: C_ne (ECEF -> local NED at the true position) for the logged
+  // errors, 3-sigma bounds, velocity and attitude; the logged position is in
+  // the NED tangent plane at the start. Identity for --frame ned.
+  const gtsam::Point3 r_origin = true_pos.col(0);
+  const gtsam::Rot3 C_ne_origin =
+      opts.ecef ? ecef::nedToEcef(r_origin).inverse() : gtsam::Rot3();
+  auto C_ne_at = [&](uint64_t idx) {
+    return opts.ecef ? ecef::nedToEcef(true_pos.col(idx)).inverse()
+                     : gtsam::Rot3();
+  };
+  auto log_pos = [&](const gtsam::Point3& p_est) -> Eigen::Vector3d {
+    return opts.ecef ? C_ne_origin.rotate(p_est - r_origin) : p_est;
+  };
 
   int correction_count = 0;
   size_t prev_key = 0;  // key of the last keyframe (the IMU factor's start)
@@ -601,21 +704,24 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
         // Do not update prev_state / prev_bias_estimate: we keep predicting
         // from the (truth-) initialised state using the accumulating PIM.
 
-        est_pos.push_back(p_est);
-        est_vel.push_back(v_est);
-        est_att.push_back(R_est);
+        // Logged in NED (identity for --frame ned).
+        const gtsam::Rot3 C_ne = C_ne_at(idx);
+        est_pos.push_back(log_pos(p_est));
+        est_vel.push_back(C_ne.rotate(v_est));
+        est_att.push_back(C_ne * R_est);
         est_acc_bias.push_back(prev_bias_estimate.accelerometer());
         est_gyro_bias.push_back(prev_bias_estimate.gyroscope());
 
-        Eigen::Vector3d p_err =
+        Eigen::Vector3d p_err = C_ne.rotate(
             p_est - Eigen::Vector3d(true_pos(0, idx), true_pos(1, idx),
-                                    true_pos(2, idx));
-        Eigen::Vector3d v_err =
+                                    true_pos(2, idx)));
+        Eigen::Vector3d v_err = C_ne.rotate(
             v_est - Eigen::Vector3d(true_vel(0, idx), true_vel(1, idx),
-                                    true_vel(2, idx));
+                                    true_vel(2, idx)));
         gtsam::Rot3 R_true =
-            gtsam::Rot3::Quaternion(true_att(0, idx), true_att(1, idx),
-                                    true_att(2, idx), true_att(3, idx));
+            C_ne * gtsam::Rot3::Quaternion(true_att(0, idx), true_att(1, idx),
+                                           true_att(2, idx), true_att(3, idx));
+        R_est = C_ne * R_est;
         Eigen::Vector3d a_err(ssa(R_est.roll() - R_true.roll()),
                               ssa(R_est.pitch() - R_true.pitch()),
                               ssa(R_est.yaw() - R_true.yaw()));
@@ -682,7 +788,7 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
       // Preintegration only between aiding measurements: no keyframe in an
       // outage. The preintegration continues from the last keyframe
       // prev_key; the output is its prediction.
-      const bool skip_keyframe = !gnss_ok;
+      const bool skip_keyframe = !gnss_ok && !opts.outage_keyframes;
 
       // Bias predicted from the last keyframe: decays as exp(-T/tau) for GM,
       // constant for CB (same model as the bias residual of the IMU factor).
@@ -699,11 +805,21 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
         }
       };
 
-      // IMU factor from the last keyframe to key k.
+      // IMU factor from the last keyframe to key k. ECEF: the noise model is
+      // the residual covariance at the predicted attitude (rotating frame).
       auto make_imu_factor = [&](size_t k) {
         if constexpr (UseSE23) {
+          if (opts.ecef)
+            return Factor(X(prev_key), X(k), B(prev_key), B(k), *preintegrated,
+                          preintegrated->predict(prev_state, prev_bias_estimate)
+                              .rotation());
           return Factor(X(prev_key), X(k), B(prev_key), B(k), *preintegrated);
         } else {
+          if (opts.ecef)
+            return Factor(X(prev_key), V(prev_key), X(k), V(k), B(prev_key),
+                          B(k), *preintegrated,
+                          preintegrated->predict(prev_state, prev_bias_estimate)
+                              .attitude());
           return Factor(X(prev_key), V(prev_key), X(k), V(k), B(prev_key),
                         B(k), *preintegrated);
         }
@@ -773,10 +889,11 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
 
         if (gnss_ok) {
           if constexpr (UseSE23) {
-            graph.add(GPSFactorSE23(X(correction_count), gps_meas, gnss_noise));
+            graph.add(GPSFactorSE23(X(correction_count), gps_meas,
+                                    gnss_noise_at(gps_meas)));
           } else {
-            graph.add(
-                gtsam::GPSFactor(X(correction_count), gps_meas, gnss_noise));
+            graph.add(gtsam::GPSFactor(X(correction_count), gps_meas,
+                                       gnss_noise_at(gps_meas)));
           }
         }
 
@@ -804,6 +921,9 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
         prev_key = correction_count;
 
         preintegrated->resetIntegrationAndSetBias(prev_bias_estimate);
+        if (opts.ecef)
+          preintegrated->setGravityAlongPath(prev_state, ecef::gravitation,
+                                             ecef::gravitationGradient);
 
         try {
           x_cov = smoother.marginalCovariance(X(correction_count));
@@ -815,25 +935,27 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
         }
       }
 
-      // Store estimates
-      est_pos.push_back(p_est);
-      est_vel.push_back(v_est);
-      est_att.push_back(R_est);
+      // Store estimates (logged in NED; identity for --frame ned)
+      const gtsam::Rot3 C_ne = C_ne_at(idx);
+      est_pos.push_back(log_pos(p_est));
+      est_vel.push_back(C_ne.rotate(v_est));
+      est_att.push_back(C_ne * R_est);
       est_acc_bias.push_back(bias_est.accelerometer());
       est_gyro_bias.push_back(bias_est.gyroscope());
 
       // Compute errors
-      Eigen::Vector3d p_err =
+      Eigen::Vector3d p_err = C_ne.rotate(
           p_est -
-          Eigen::Vector3d(true_pos(0, idx), true_pos(1, idx), true_pos(2, idx));
-      Eigen::Vector3d v_err =
+          Eigen::Vector3d(true_pos(0, idx), true_pos(1, idx), true_pos(2, idx)));
+      Eigen::Vector3d v_err = C_ne.rotate(
           v_est -
-          Eigen::Vector3d(true_vel(0, idx), true_vel(1, idx), true_vel(2, idx));
+          Eigen::Vector3d(true_vel(0, idx), true_vel(1, idx), true_vel(2, idx)));
 
       // Attitude error (Euler angles): R_err = R_true^T * R_est
       gtsam::Rot3 R_true =
-          gtsam::Rot3::Quaternion(true_att(0, idx), true_att(1, idx),
-                                  true_att(2, idx), true_att(3, idx));
+          C_ne * gtsam::Rot3::Quaternion(true_att(0, idx), true_att(1, idx),
+                                         true_att(2, idx), true_att(3, idx));
+      R_est = C_ne * R_est;
       Eigen::Vector3d a_err(ssa(R_est.roll() - R_true.roll()),
                             ssa(R_est.pitch() - R_true.pitch()),
                             ssa(R_est.yaw() - R_true.yaw()));
@@ -872,7 +994,11 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
         } else {
           sig3.segment<3>(3) =
               3.0 * parnav::sigmaNed(R_est, x_cov.block<3, 3>(3, 3));
-          sig3.segment<3>(6) = 3.0 * v_cov.diagonal().cwiseSqrt();  // NED
+          // nav frame (ECEF: rotated to NED)
+          sig3.segment<3>(6) = 3.0 * (C_ne.matrix() * v_cov *
+                                      C_ne.matrix().transpose())
+                                         .diagonal()
+                                         .cwiseSqrt();
         }
         for (int k = 0; k < 6; ++k)
           sig3(9 + k) = 3.0 * std::sqrt(b_cov(k, k));  // IMU axes
@@ -885,7 +1011,8 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
           if constexpr (UseSE23)
             Cv = parnav::covNed(R_est, x_cov.block<3, 3>(3, 3));
           else
-            Cv = v_cov.block<3, 3>(0, 0);  // NED already
+            Cv = C_ne.matrix() * v_cov.block<3, 3>(0, 0) *
+                 C_ne.matrix().transpose();  // nav frame -> NED
           fc << upper(parnav::covEuler(R_est, x_cov.block<3, 3>(0, 0))),
               upper(Cv),
               upper(parnav::covNed(R_est,
@@ -915,7 +1042,8 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
   std::string se23_tag = UseSE23 ? "_se23" : "";
   std::string output_file =
       opts.output_dir + "longrange_" +
-      (opts.tag.empty() ? case_tag(opts.imu_grade, opts.observable, opts.rtk)
+      (opts.tag.empty() ? case_tag(opts.imu_grade, opts.observable, opts.rtk,
+                                   opts.ecef)
                         : opts.tag) +
       "_" + bias_tag + se23_tag + opts.output_suffix + ".csv";
   std::ofstream out(output_file);
@@ -1022,6 +1150,13 @@ void print_usage(const char* prog) {
       << "                           gnss 1.5/3 m (default, *_gnss files),\n"
       << "                           rtk 0.02/0.04 m (original files)\n"
       << "  --gnss-sigma h,v         override the aiding position sigma [m]\n"
+      << "  --frame {ned|ecef}       navigation frame (default: ned); ecef =\n"
+      << "                           *_ecef files, rotating WGS-84 Earth.\n"
+      << "                           Errors are logged in local NED, the\n"
+      << "                           position in the NED plane at the start\n"
+      << "  --outage-keyframes       keyframe (no GPS factor) at each aiding\n"
+      << "                           epoch in an outage (default: off, one\n"
+      << "                           IMU factor spans the outage)\n"
       << "  --imu mems               tactical MEMS (STIM300 class)\n"
       << "  --imu consumer           consumer-grade MEMS (gyro bias 100 deg/h)\n"
       << "  --tag <str>              output name tag (default <grade>_<nom|obs>)\n"
@@ -1167,6 +1302,19 @@ bool parse_args(int argc, char** argv, Options& opts) {
       opts.tag = argv[++i];
     } else if (a == "--full-cov") {
       opts.full_cov = true;
+    } else if (a == "--frame") {
+      if (!need_value(i, a)) return false;
+      std::string v = argv[++i];
+      if (v == "ned")
+        opts.ecef = false;
+      else if (v == "ecef")
+        opts.ecef = true;
+      else {
+        std::cerr << "Unknown --frame value: " << v << " (expected ned|ecef)\n";
+        return false;
+      }
+    } else if (a == "--outage-keyframes") {
+      opts.outage_keyframes = true;
     } else if (a == "--aiding-source") {
       if (!need_value(i, a)) return false;
       std::string v = argv[++i];
@@ -1261,7 +1409,7 @@ int main(int argc, char* argv[]) {
   if (opts.input_file.empty()) {
     opts.input_file =
         build_input_file(opts.data_dir, opts.imu_grade, opts.observable,
-                         opts.rtk, opts.with_noise, opts.with_bias,
+                         opts.rtk, opts.ecef, opts.with_noise, opts.with_bias,
                          opts.aiding_hz, opts.run);
   }
   if (opts.gnss_sigma_h < 0.0) {  // default sigma of the aiding source
