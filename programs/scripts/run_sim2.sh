@@ -9,7 +9,9 @@
 #                                     consistency_fog_nom_gnss_ecef.txt
 #   ROOT/paper/tables/                LaTeX tables (rmse_all, rmse_outage,
 #                                     pos_end, pos_hv)
-#   ROOT/paper/figures/               run 01 and outage figures
+#   ROOT/paper/figures/               run 01 and outage figures, and
+#                                     longrange_gm_cb_outages_<case>: GM
+#                                     against CB in the four outages
 #
 # Environment:
 #   MC_RUNS   Monte Carlo runs (default 20)
@@ -23,6 +25,12 @@ CASE=fog_nom_gnss_ecef
 
 CASES="$CASE" MC_RUNS="$MC_RUNS" T9_ECEF_DIR="$ROOT" \
   "$REPO/programs/scripts/run_longrange_all.sh"
+
+echo "=== sim2: GM against CB figure" >&2
+"${MATLAB:-/Applications/MATLAB_R2025b.app/bin/matlab}" -batch "addpath('$REPO/programs/scripts/matlab'); \
+plot_gm_cb_outages_ml('$REPO/programs/scripts/results/longrange_$CASE/manifest_$CASE.tsv', \
+'$CASE', '$ROOT/paper/figures')" 2>&1 | { grep -v "Directory access" || true; } >&2
+find "$ROOT" -name '._*' -delete
 
 echo "=== sim2: NEES" >&2
 "$REPO/.venv/bin/python" "$REPO/programs/scripts/longrange_consistency.py" \
