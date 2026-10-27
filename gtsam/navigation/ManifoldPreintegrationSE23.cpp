@@ -60,8 +60,9 @@ inline Matrix3 so3_J_l(const Vector3& theta) {
   return I_3x3 + c1 * S + c2 * S * S;
 }
 
-/// C_hat(w_hat, dt) = ∫₀ᵈᵗ τ Exp(-w_hat τ) dτ — first-moment integral (ref §2),
-/// the position-increment kernel of the constant-body-IMU model.
+/// C_hat(w_hat, dt) = ∫₀ᵈᵗ τ Exp(-w_hat τ) dτ — first-moment integral.
+/// It equals Exp(-w dt)·M(w, dt), i.e. minus the rho/acc block of G_j.
+/// Here it is only used to build the mean kernel M (se23_pos_kernel).
 inline Matrix3 se23_C_hat(const Vector3& w_hat, double dt) {
   const double w = w_hat.norm();
   const Matrix3 Sw = skewSymmetric(w_hat);
@@ -85,8 +86,8 @@ inline Matrix3 se23_C_hat(const Vector3& w_hat, double dt) {
 
 /// Constant-body-force position-increment kernel (the MEAN position kernel):
 ///   M(w,dt) = ∫₀ᵈᵗ ∫₀ᵘ Exp(w τ) dτ du = dt²·J_l(w·dt) − ∫₀ᵈᵗ τ·Exp(w τ) dτ.
-/// NOTE: this is NOT se23_C_hat = ∫₀ᵈᵗ τ·Exp(−w τ) dτ, which is the noise-gain
-/// (G_j) kernel. Using C_hat as the mean kernel drifts position under rotation.
+/// NOTE: this is NOT se23_C_hat = ∫₀ᵈᵗ τ·Exp(−w τ) dτ. Using C_hat as the mean
+/// kernel drifts position under rotation.
 /// Since ∫τExp(+w τ) equals se23_C_hat evaluated at −w (only the odd Sω term
 /// flips), M(w,dt) = dt²·J_l(w dt) − se23_C_hat(−w, dt).
 inline Matrix3 se23_pos_kernel(const Vector3& w_hat, double dt) {
@@ -147,11 +148,10 @@ inline Se23 se23_full_increment(const Vector3& f_hat,
 
 /// SE_2(3) input Jacobian G_j for the ConstantBodyImu increment, cols
 /// [acc(0-2), gyro(3-5)], rows [theta, nu, rho]. Computed by central finite
-/// differences of the increment tangent d log(Yhat^{-1} Yhat(meas+delta)) — so
-/// the (mean, gain) pairing (ref §9, Remark 5) holds exactly, instead of the
-/// hand-derived d_v/d_p kernels (whose d_p was tied to the wrong C_hat mean and
-/// silently broke when the mean was corrected to M). Bias enters as
-/// meas_corrected = meas - bias, so G = -d/d(meas).
+/// differences of the increment tangent d log(Yhat^{-1} Yhat(meas+delta)), so
+/// G is the exact first-order Jacobian of the same increment that update()
+/// uses for the mean. Bias enters as meas_corrected = meas - bias, so
+/// G = -d/d(meas).
 inline Matrix96 se23_G_j_full(const Vector3& w_hat, const Vector3& f_hat,
                               double dt) {
   const Se23 Yinv = se23_full_increment(f_hat, w_hat, dt).inverse();
