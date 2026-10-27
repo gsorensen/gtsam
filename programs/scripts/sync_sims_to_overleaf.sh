@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Copy the paper files of Sim 1 and Sim 2 from the T9 drive to the Overleaf
 # project:
-#   /Volumes/T9/TAES/<sim>/paper/tables/*.tex   -> <Overleaf>/tables/<sim>/
-#   /Volumes/T9/TAES/<sim>/paper/figures/*.pdf  -> <Overleaf>/figures/<sim>/
+#   /Volumes/T9/TAES/<sim>_v2/paper/tables/*.tex   -> <Overleaf>/tables/<sim>/
+#   /Volumes/T9/TAES/<sim>_v2/paper/figures/*.pdf  -> <Overleaf>/figures/<sim>/
+# (<sim>_v2: the consolidated runs of run_sim1.sh and run_sim2.sh)
 # The folders are made on the first real run. Same rules as
 # sync_longrange_to_overleaf.sh, which does the copy.
 #
@@ -23,6 +24,6 @@ SIMS=("$@"); [[ ${#SIMS[@]} -gt 0 ]] || SIMS=(sim1 sim2)
 for sim in "${SIMS[@]}"; do
   case "$sim" in sim1|sim2) ;; *) echo "Unknown sim: $sim (expected sim1|sim2)" >&2; exit 1 ;; esac
   echo "=== $sim"
-  SRC="$T9_ROOT/$sim" TABLE_SUBDIR="tables/$sim" FIGURE_SUBDIR="figures/$sim" \
+  SRC="$T9_ROOT/${sim}_v2" TABLE_SUBDIR="tables/$sim" FIGURE_SUBDIR="figures/$sim" \
     "$HERE/sync_longrange_to_overleaf.sh" ${DRY[@]+"${DRY[@]}"}
 done

@@ -199,6 +199,7 @@ inline std::string build_input_file(const std::string& data_dir,
 struct Options {
   bool use_gauss_markov = true;
   bool use_se23 = true;
+  bool use_stock = false;  // --preint gtsam: unmodified GTSAM 4.3 classes
   Aiding aiding_scheme = Aiding::GNSS;
   ImuGrade imu_grade = ImuGrade::FOG;
   bool observable = false;  // --profile observable: the *_obs data set
@@ -368,12 +369,21 @@ class GPSFactorSE23 : public gtsam::NoiseModelFactorN<gtsam::Se23> {
 // Main estimation loop — templated on bias + preintegrator family
 // ============================================================================
 
-template <class BIAS, bool UseSE23>
+// Stock: the unmodified GTSAM 4.3 PreintegratedCombinedMeasurements and
+// CombinedImuFactor (ConstantBias, NED only) instead of the fork's legacy
+// sibling.
+template <class BIAS, bool UseSE23, bool Stock = false>
 void run_estimation(const SimulationData& sd, const Options& opts) {
   // -- Select preintegrator / factor family --
-  using PIMLegacy = gtsam::PreintegratedCombinedMeasurementsGMT<
-      gtsam::ManifoldPreintegrationT<BIAS>, BIAS>;
-  using FactorLegacy = gtsam::CombinedImuFactorGMT<PIMLegacy, BIAS>;
+  using PIMLegacy = std::conditional_t<
+      Stock, gtsam::PreintegratedCombinedMeasurements,
+      gtsam::PreintegratedCombinedMeasurementsGMT<
+          gtsam::ManifoldPreintegrationT<BIAS>, BIAS>>;
+  using FactorLegacy =
+      std::conditional_t<Stock, gtsam::CombinedImuFactor,
+                         gtsam::CombinedImuFactorGMT<PIMLegacy, BIAS>>;
+  using Params = std::conditional_t<Stock, gtsam::PreintegrationCombinedParams,
+                                    gtsam::PreintegrationCombinedParamsT<BIAS>>;
 
   using PIMSE23 = gtsam::PreintegratedCombinedMeasurements2T<
       gtsam::ManifoldPreintegrationSE23<BIAS>, BIAS>;
@@ -449,7 +459,7 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
   std::cout << "sigma_b_ars: " << sigma_b_ars << "\n";
 
   // Preintegration params
-  auto p = gtsam::PreintegrationCombinedParamsT<BIAS>::MakeSharedD(g0);
+  auto p = Params::MakeSharedD(g0);
   p->accelerometerCovariance = gtsam::I_3x3 * sigma_v * sigma_v;
   p->gyroscopeCovariance = gtsam::I_3x3 * sigma_q * sigma_q;
   p->integrationCovariance = gtsam::I_3x3 * 1e-10;
@@ -576,6 +586,8 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
     preintegrated = std::make_shared<PIM>(p, prior_bias,
                                           Eigen::Matrix<double, 15, 15>::Zero(),
                                           opts.increment, opts.cov_method);
+  } else if constexpr (Stock) {
+    preintegrated = std::make_shared<PIM>(p, prior_bias);
   } else {
     preintegrated = std::make_shared<PIM>(
         p, prior_bias, Eigen::Matrix<double, 15, 15>::Zero(),
@@ -594,9 +606,11 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
   BIAS prev_bias_estimate = prior_bias;
   // ECEF: gravitation along the path predicted from the last keyframe,
   // coupled to the keyframe state through the gravity gradient.
-  if (opts.ecef)
-    preintegrated->setGravityAlongPath(prev_state, ecef::gravitation,
-                                       ecef::gravitationGradient);
+  if constexpr (!Stock) {
+    if (opts.ecef)
+      preintegrated->setGravityAlongPath(prev_state, ecef::gravitation,
+                                         ecef::gravitationGradient);
+  }
 
   // IMU data
   Eigen::MatrixXd imu_f = sd.imu_f();
@@ -815,11 +829,13 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
                               .rotation());
           return Factor(X(prev_key), X(k), B(prev_key), B(k), *preintegrated);
         } else {
-          if (opts.ecef)
-            return Factor(X(prev_key), V(prev_key), X(k), V(k), B(prev_key),
-                          B(k), *preintegrated,
-                          preintegrated->predict(prev_state, prev_bias_estimate)
-                              .attitude());
+          if constexpr (!Stock) {
+            if (opts.ecef)
+              return Factor(X(prev_key), V(prev_key), X(k), V(k), B(prev_key),
+                            B(k), *preintegrated,
+                            preintegrated->predict(prev_state, prev_bias_estimate)
+                                .attitude());
+          }
           return Factor(X(prev_key), V(prev_key), X(k), V(k), B(prev_key),
                         B(k), *preintegrated);
         }
@@ -921,9 +937,11 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
         prev_key = correction_count;
 
         preintegrated->resetIntegrationAndSetBias(prev_bias_estimate);
-        if (opts.ecef)
-          preintegrated->setGravityAlongPath(prev_state, ecef::gravitation,
-                                             ecef::gravitationGradient);
+        if constexpr (!Stock) {
+          if (opts.ecef)
+            preintegrated->setGravityAlongPath(prev_state, ecef::gravitation,
+                                               ecef::gravitationGradient);
+        }
 
         try {
           x_cov = smoother.marginalCovariance(X(correction_count));
@@ -1039,7 +1057,7 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
   // --- Export results to CSV ---
   std::string bias_tag =
       std::is_same_v<BIAS, gtsam::imuBias::GaussMarkovBias> ? "gm" : "cb";
-  std::string se23_tag = UseSE23 ? "_se23" : "";
+  std::string se23_tag = UseSE23 ? "_se23" : Stock ? "_gtsam" : "";
   std::string output_file =
       opts.output_dir + "longrange_" +
       (opts.tag.empty() ? case_tag(opts.imu_grade, opts.observable, opts.rtk,
@@ -1129,13 +1147,16 @@ void print_usage(const char* prog) {
       << "  --bias {gm|cb}           bias model (default: gm)\n"
       << "                           gm = 1st-order Gauss-Markov,\n"
       << "                           cb = constant / random-walk bias\n"
-      << "  --preint {se23|legacy}   preintegrator (default: se23)\n"
+      << "  --preint {se23|legacy|gtsam}  preintegrator (default: se23)\n"
       << "                           se23   = ManifoldPreintegrationSE23 +\n"
       << "                                    CombinedImuFactor2 on "
          "ExtendedPose3\n"
       << "                           legacy = ManifoldPreintegration +\n"
       << "                                    CombinedImuFactor on (Pose3, "
          "Vector3)\n"
+      << "                           gtsam  = stock GTSAM 4.3 Preintegrated"
+         "CombinedMeasurements +\n"
+      << "                                    CombinedImuFactor (cb, ned only)\n"
       << "  --imu {fog|rlg}          IMU grade (default: fog)\n"
       << "                           fog = LCI-100 class, rlg = HG9900 class\n"
       << "  --profile {nominal|observable}  flight profile data set (default:\n"
@@ -1227,6 +1248,10 @@ bool parse_args(int argc, char** argv, Options& opts) {
         opts.use_se23 = true;
       else if (v == "legacy")
         opts.use_se23 = false;
+      else if (v == "gtsam") {
+        opts.use_se23 = false;
+        opts.use_stock = true;
+      }
       else {
         std::cerr << "Unknown --preint value: " << v << "\n";
         return false;
@@ -1444,6 +1469,10 @@ int main(int argc, char* argv[]) {
   using GM = gtsam::imuBias::GaussMarkovBias;
   using CB = gtsam::imuBias::ConstantBias;
 
+  if (opts.use_stock && opts.use_gauss_markov) {
+    std::cerr << "--preint gtsam supports only --bias cb\n";
+    return 1;
+  }
   try {
     if (opts.use_gauss_markov) {
       printf(
@@ -1454,6 +1483,13 @@ int main(int argc, char* argv[]) {
         run_estimation<GM, true>(*sd, opts);
       else
         run_estimation<GM, false>(*sd, opts);
+    } else if (opts.use_stock) {
+      printf("Using stock GTSAM 4.3 CombinedImuFactor (constant bias)\n");
+      if (opts.ecef) {
+        std::cerr << "--preint gtsam supports only --frame ned\n";
+        return 1;
+      }
+      run_estimation<CB, false, true>(*sd, opts);
     } else {
       printf("Using constant (random walk) bias model\n");
       if (opts.use_se23)
