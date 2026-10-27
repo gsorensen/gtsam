@@ -7,6 +7,8 @@
 #   1  : exact inverse of the full (ConstantBodyImu) increment, as Sim 1,
 #   20 : 2 kHz truth, IMU = mean rate and specific force over each 100 Hz
 #        interval, so neither increment model is exact (fair).
+# PROFILE sets the flight: nominal (Sim 1) or abrupt (Sim 1b: turns of
+# 20-30 deg/s with 1 s roll ramps, pull-ups and push-overs).
 #   1. generate MC_RUNS input CSVs in DATA_DIR,
 #   2. run the fixed-lag smoother: results and manifest in ROOT/results,
 #   3. analyse (sim1_5_analysis.py; there "Brossard" = brossard + simple
@@ -15,8 +17,10 @@
 #
 # Environment:
 #   IMU_SUB   truth sub-steps per IMU sample (default 20)
+#   PROFILE   nominal (default) | abrupt
 #   MC_RUNS   Monte Carlo runs (default 100)
-#   ROOT      storage root (default /Volumes/T9/TAES/sim1_fair_sub<IMU_SUB>)
+#   ROOT      storage root (default /Volumes/T9/TAES/sim1_fair_sub<IMU_SUB>,
+#             sim1b_fair_sub<IMU_SUB> for PROFILE=abrupt)
 #   DATA_DIR  input CSV dir (default parnav_ins_simulator/data/sim1_fair_inputs)
 #   LAGS      smoother lags [s] (default "2 5")
 #   MATLAB    MATLAB binary (default /Applications/MATLAB_R2025b.app/bin/matlab)
@@ -26,8 +30,10 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BIN="${BIN:-$REPO/_build/programs/LongRangeFixedLagSmoother}"
 SIM_DIR="${SIM_DIR:-/Users/ghms/ws/ntnu/parnav_ins_simulator/ins_mekf}"
 IMU_SUB="${IMU_SUB:-20}"
+PROFILE="${PROFILE:-nominal}"
 MC_RUNS="${MC_RUNS:-100}"
-ROOT="${ROOT:-/Volumes/T9/TAES/sim1_fair_sub$IMU_SUB}"
+SIM=sim1; [[ "$PROFILE" = abrupt ]] && SIM=sim1b
+ROOT="${ROOT:-/Volumes/T9/TAES/${SIM}_fair_sub$IMU_SUB}"
 DATA_DIR="${DATA_DIR:-/Users/ghms/ws/ntnu/parnav_ins_simulator/data/sim1_fair_inputs}"
 MATLAB="${MATLAB:-/Applications/MATLAB_R2025b.app/bin/matlab}"
 LAGS="${LAGS:-2 5}"
@@ -36,10 +42,10 @@ TAG=sim1_fair_takeoff_mems
 PREFIX=takeoff_mems
 mkdir -p "$DATA_DIR" "$ROOT"
 
-echo "=== sim1 fair: generate $MC_RUNS runs, imu_sub $IMU_SUB" >&2
+echo "=== sim1 fair: generate $MC_RUNS runs, imu_sub $IMU_SUB, profile $PROFILE" >&2
 find "$DATA_DIR" -maxdepth 1 -name "${PREFIX}_[0-9]*_cpp.csv" -delete
 (cd "$SIM_DIR" && "$MATLAB" -batch "num_mc_runs=$MC_RUNS; imu_sub=$IMU_SUB; \
-data_dir='$DATA_DIR'; run_takeoff_mems_simulation") 2>&1 \
+profile='$PROFILE'; data_dir='$DATA_DIR'; run_takeoff_mems_simulation") 2>&1 \
   | { grep -v "^Saved \|Warning: Directory" || true; } | tee "$ROOT/generator.txt" >&2
 
 echo "=== sim1 fair: run" >&2
