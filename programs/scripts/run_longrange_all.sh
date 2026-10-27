@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Generate, smooth and store all long-range cases, one case at a time:
+# Generate, run and store all long-range cases, one case at a time:
 #   1. run_longrange_simulation.m makes the input CSVs on the internal disk
 #      (about 15.5 GB for 100 runs) and the flight-path figures on T9_DIR,
-#   2. run_longrange_matrix.sh smooths them and makes tables and figures,
+#   2. run_longrange_matrix.sh runs the fixed-lag smoother on them and makes
+#      tables and figures,
 #   3. the results are copied to the storage root, split in two parts:
 #        T9_DIR/paper/tables/   LaTeX tables          (copy to Overleaf)
 #        T9_DIR/paper/figures/  PDF figures            (copy to Overleaf)
@@ -17,7 +18,7 @@
 #            _single: RTK data and a smoother lag of 10 s, the settings of the
 #            14 Oct single-factor runs (fog_nom_single, fog_obs_single);
 #            _ecef after _gnss (for example fog_nom_gnss_ecef): ECEF data of
-#            run_longrange_ecef_simulation.m, smoothed with --frame ecef, and
+#            run_longrange_ecef_simulation.m, run with --frame ecef, and
 #            stored under T9_ECEF_DIR (no flight figures)
 #   MC_RUNS  Monte Carlo runs for each case (default 100)
 #   T9_DIR   storage root (default /Volumes/T9/TAES/longrange)
@@ -67,7 +68,7 @@ for tag in $CASES; do
 num_mc_runs=$MC_RUNS; data_dir='$DATA_DIR'; fig_dir='$store/figures_flight'; \
 save_figures=$save_fig; $generator") 2>&1 | { grep -v "^Saved .*_noisy_biased" || true; } >&2
 
-  echo "=== $tag: smooth" >&2
+  echo "=== $tag: run" >&2
   out="$REPO/programs/scripts/results/longrange_$tag"
   rm -rf "$out"   # old results of this case only
   AIDING="$aiding" IMU="$imu" PROFILE="$profile" DATA_DIR="$DATA_DIR" MC_RUNS="$MC_RUNS" OUT="$out" \

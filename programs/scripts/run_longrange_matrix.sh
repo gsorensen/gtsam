@@ -21,6 +21,7 @@
 #   FRAME    ned (default) | ecef: data of run_longrange_ecef_simulation.m
 #            (input tag suffix _ecef), smoothed with --frame ecef
 #   LAG      smoother lag [s] (default: the LongRangeFixedLagSmoother default)
+#   FULL_COV 1 to log the full 3x3 covariances (--full-cov; default 0)
 #   TAG_SUFFIX  added to the case tag in all output names (default none),
 #            for example _single (run_longrange_all.sh); in the result CSV
 #            names it comes after the bias tag, as in the 14 Oct runs
@@ -98,6 +99,7 @@ for r in $(seq 1 "$MC_RUNS"); do
     "$BIN" --imu "$IMU" --profile "$PROFILE" --data-dir "$DATA_DIR" --run "$r" \
       --preint "$preint" --bias "$bias" $extra \
       --aiding-source "$AIDING" --frame "$FRAME" ${LAG:+--lag "$LAG"} \
+      $([[ "${FULL_COV:-0}" = 1 ]] && echo --full-cov) \
       --init-from-truth --output-dir "$OUT/" --output-suffix "${TAG_SUFFIX:-}$sfx" > "$log" 2>&1 \
       || echo "FAIL: run $run $pose $bias $label (see $log)" >&2 &
     csv="$OUT/longrange_${DTAG}_${bias}${s23}${TAG_SUFFIX:-}${sfx}.csv"
