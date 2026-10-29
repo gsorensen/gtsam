@@ -20,9 +20,18 @@
  *   clean : the noise-free preintegration of the same configuration, so only
  *           the noise propagation is tested.
  *
- * Output: the mean NEES over the runs, for the full 15-d residual (expected
- * 15) and for the theta, nu, rho (expected 3 each) and bias (expected 6)
- * blocks, with the 95 % band of the mean 15-d NEES, chi2(15 M) / M.
+ * Output:
+ *   - the mean NEES over the runs, for the full 15-d residual (expected 15)
+ *     and for the theta, nu, rho (expected 3 each) and bias (expected 6)
+ *     blocks, with the 95 % band of the mean 15-d NEES, chi2(15 M) / M,
+ *   - test 1: the mean covariance P of each configuration against Van Loan
+ *     (largest relative sigma difference per block, largest correlation
+ *     difference, relative Frobenius norm),
+ *   - for each block and reference: predicted sigma (from the mean P), sample
+ *     std, RMSE (includes the mean error) and std / sigma,
+ *   - test 2: for each block pair, the largest predicted |correlation| and
+ *     the largest |sample - predicted| correlation (sampling std about
+ *     1/sqrt(M)).
  *
  * Usage: FactorMonteCarlo [--rate Hz] [--T s] [--wscale rad/s]
  *            [--grade fog|mems|consumer] [--noise-scale s] [--runs M]
@@ -34,6 +43,7 @@
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
+#include <array>
 #include <iostream>
 #include <mutex>
 #include <random>
@@ -125,6 +135,23 @@ void addNees(const Vector& r, const Matrix& S, double* acc) {
   }
 }
 
+// Correlation matrix of a covariance matrix.
+Matrix corr(const Matrix& C) {
+  const Vector d = C.diagonal().cwiseSqrt().cwiseInverse();
+  return d.asDiagonal() * C * d.asDiagonal();
+}
+
+// Blocks of the 15-d residual and the block pairs of the correlation test.
+const int kStart[5] = {0, 3, 6, 9, 12};
+const char* kBlock[5] = {"theta", "nu", "rho", "b_acc", "b_gyro"};
+struct Pair {
+  const char* name;
+  int r0, nr, c0, nc;
+};
+const Pair kPairs[5] = {{"theta-nu", 0, 3, 3, 3}, {"theta-rho", 0, 3, 6, 3},
+                        {"nu-rho", 3, 3, 6, 3}, {"pose-b_acc", 0, 9, 9, 3},
+                        {"pose-b_gyro", 0, 9, 12, 3}};
+
 bool parse(int argc, char** argv, Options& o) {
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -182,11 +209,18 @@ int main(int argc, char** argv) {
   }
 
   std::vector<Sums> sums(kConfigs.size());
+  // Residuals of all runs ([config][truth|clean], runs x 15) and the sum of
+  // the factor covariances, for the covariance statistics.
+  std::vector<std::array<Matrix, 2>> res(kConfigs.size());
+  for (auto& a : res)
+    for (auto& m : a) m = Matrix::Zero(o.runs, 15);
+  std::vector<Matrix> Ssum(kConfigs.size(), Matrix::Zero(15, 15));
   std::mutex mtx;
   const int nthreads = o.threads > 0 ? o.threads
                        : std::max(1u, std::thread::hardware_concurrency());
   auto worker = [&](int tid) {
     std::vector<Sums> local(kConfigs.size());
+    std::vector<Matrix> localS(kConfigs.size(), Matrix::Zero(15, 15));
     for (int m = tid; m < o.runs; m += nthreads) {
       std::mt19937 gen(o.seed * 100003u + m);
       std::normal_distribution<double> nd;
@@ -210,11 +244,15 @@ int main(int argc, char** argv) {
         Vector r(15);
         r << pims[c].computeError(xi, xj_truth, CB(), {}, {}, {}), rb;
         addNees(r, S, local[c].truth);
+        res[c][0].row(m) = r.transpose();  // each run has its own row
         r.head<9>() = pims[c].computeError(xi, xj_clean[c], CB(), {}, {}, {});
         addNees(r, S, local[c].clean);
+        res[c][1].row(m) = r.transpose();
+        localS[c] += S;
       }
     }
     std::lock_guard<std::mutex> lock(mtx);
+    for (size_t c = 0; c < kConfigs.size(); ++c) Ssum[c] += localS[c];
     for (size_t c = 0; c < kConfigs.size(); ++c)
       for (int i = 0; i < 5; ++i) {
         sums[c].truth[i] += local[c].truth[i];
@@ -243,6 +281,72 @@ int main(int argc, char** argv) {
       std::cout << std::left << std::setw(17) << kConfigs[c].name << " "
                 << std::setw(6) << (ref == 0 ? "truth" : "clean") << std::right;
       for (int i = 0; i < 5; ++i) std::cout << std::setw(7) << s[i] / M;
+      std::cout << "\n";
+    }
+
+  std::vector<Matrix> P(kConfigs.size());
+  for (size_t c = 0; c < kConfigs.size(); ++c) P[c] = Ssum[c] / M;
+  const Matrix& PV = P.back();  // Van Loan (exact discretisation)
+  const Matrix CV = corr(PV);
+
+  std::cout << "## test 1: mean P against Van Loan (max |sigma/sigma_VL - 1| per "
+               "block, max |corr - corr_VL|, ||P - P_VL||_F / ||P_VL||_F)\n"
+            << "config          ";
+  for (const char* b : kBlock) std::cout << std::setw(11) << b;
+  std::cout << "       corr   frob\n" << std::scientific << std::setprecision(2);
+  for (size_t c = 0; c + 1 < kConfigs.size(); ++c) {
+    std::cout << std::left << std::setw(16) << kConfigs[c].name << std::right;
+    const Vector q = (P[c].diagonal().array() / PV.diagonal().array()).sqrt() - 1;
+    for (int b = 0; b < 5; ++b)
+      std::cout << std::setw(11) << q.segment(kStart[b], 3).cwiseAbs().maxCoeff();
+    std::cout << std::setw(11) << (corr(P[c]) - CV).cwiseAbs().maxCoeff()
+              << std::setw(10) << (P[c] - PV).norm() / PV.norm() << "\n";
+  }
+
+  std::cout << "## predicted sigma (mean P), sample std and RMSE, RMS over the 3 "
+               "axes of each block\n"
+            << "config            ref    block       sigma        std       rmse"
+               "  std/sigma\n";
+  for (size_t c = 0; c < kConfigs.size(); ++c)
+    for (int ref = 0; ref < 2; ++ref) {
+      const Matrix& E = res[c][ref];
+      const Vector mean = E.colwise().mean();
+      const Matrix D = E.rowwise() - mean.transpose();
+      const Vector var = D.colwise().squaredNorm() / (M - 1);
+      const Vector ms = E.colwise().squaredNorm() / M;
+      for (int b = 0; b < 5; ++b) {
+        auto rms3 = [&](const Vector& v) {
+          return std::sqrt(v.segment(kStart[b], 3).mean());
+        };
+        const double sig = rms3(P[c].diagonal()), sd = rms3(var);
+        std::cout << std::left << std::setw(17) << kConfigs[c].name << " "
+                  << std::setw(6) << (ref == 0 ? "truth" : "clean") << " "
+                  << std::setw(7) << kBlock[b] << std::right << std::setw(11)
+                  << sig << std::setw(11) << sd << std::setw(11) << rms3(ms)
+                  << std::fixed << std::setprecision(3) << std::setw(11)
+                  << sd / sig << std::scientific << std::setprecision(2) << "\n";
+      }
+    }
+
+  std::cout << std::fixed << std::setprecision(3)
+            << "## test 2: correlations (max |predicted|, max |sample - "
+               "predicted|; sampling std ~ "
+            << 1 / std::sqrt(M) << ")\nconfig            ref   ";
+  for (const auto& pr : kPairs) std::cout << std::setw(14) << pr.name;
+  std::cout << "\n";
+  for (size_t c = 0; c < kConfigs.size(); ++c)
+    for (int ref = 0; ref < 2; ++ref) {
+      const Matrix& E = res[c][ref];
+      const Matrix D = E.rowwise() - E.colwise().mean();
+      const Matrix CS = corr(D.transpose() * D / (M - 1)), CP = corr(P[c]);
+      std::cout << std::left << std::setw(17) << kConfigs[c].name << " "
+                << std::setw(6) << (ref == 0 ? "truth" : "clean") << std::right;
+      for (const auto& pr : kPairs) {
+        const Matrix cp = CP.block(pr.r0, pr.c0, pr.nr, pr.nc);
+        const Matrix cs = CS.block(pr.r0, pr.c0, pr.nr, pr.nc);
+        std::cout << std::setw(7) << cp.cwiseAbs().maxCoeff() << std::setw(7)
+                  << (cs - cp).cwiseAbs().maxCoeff();
+      }
       std::cout << "\n";
     }
   return 0;
