@@ -118,8 +118,9 @@ def table_env(caption, label, colspec, header, body):
         *body, r"\bottomrule", r"\end{tabular}", r"\end{table}", ""])
 
 
-def phase_header(cols, phase_tex, first):
-    """Two header rows: phase groups (with cmidrules) and quantity [unit]."""
+def phase_header(cols, phase_tex, first, units=True):
+    """Two header rows: phase groups (with cmidrules) and quantity [unit]
+    (quantity only with units=False)."""
     groups, i = [], 0
     while i < len(cols):
         j = i
@@ -132,7 +133,8 @@ def phase_header(cols, phase_tex, first):
         r"\multicolumn{%d}{c}{%s}" % (j - i + 1, phase_tex[p]) for p, i, j in groups)
     rules = " ".join(r"\cmidrule(lr){%d-%d}" % (n0 + i + 1, n0 + j + 1)
                      for _, i, j in groups)
-    sub = " & ".join(first + [r"%s [%s]" % (NAME[q], UNIT[q]) for q, _ in cols])
+    sub = " & ".join(first + [r"%s [%s]" % (NAME[q], UNIT[q]) if units else NAME[q]
+                              for q, _ in cols])
     return [top + r" \\", rules, sub + r" \\"]
 
 
@@ -217,7 +219,8 @@ def sim1(args):
                         body.append(" & ".join([lag_cell, SIM1_FILTERS[f]] + cells[fi]) + r" \\")
                     if li < len(lags) - 1:
                         body.append(r"\cmidrule(lr){1-%d}" % (2 + len(cols)))
-            header = phase_header(cols, SIM1_PHASE_TEX, ["Lag [s]", "Filter"])
+            header = phase_header(cols, SIM1_PHASE_TEX, ["Lag [s]", "Filter"],
+                                  units=kind == "rmse")
             what = ("RMSE" if kind == "rmse" else
                     "mean NEES (full $3\\times3$ covariance, expected 3)")
             best = "lowest value" if kind == "rmse" else "value closest to 3"
