@@ -12,8 +12,8 @@
  *                               ground station)
  *                        cs   : CS ranges to the five reflectors R1..R5
  *                        uwb  : UWB ranges to the five anchors
- * The aiding factors have a Geman-McClure kernel with the GTSAM default
- * constant (c = 1).
+ * The aiding factors have a Geman-McClure kernel, by default with the GTSAM
+ * constant (c = 1, --gm-c).
  *
  * NIS: for each aiding measurement after the handover, the program first
  * adds the IMU factor, then takes the predicted pose and its marginal
@@ -79,7 +79,9 @@ struct Options {
   // Measurement sigmas.
   double gnss_sigma_h = 0.5, gnss_sigma_v = 1.0;  // [m]
   double head_sigma_deg = 1.0;
-  double df_sigma_deg = 5.0, cs_sigma = 3.5, uwb_sigma = 1.5;  // as run_bledar
+  double df_az_sigma_deg = 5.0, df_el_sigma_deg = 5.0;  // as run_bledar
+  double cs_sigma = 3.5, uwb_sigma = 1.5;
+  double gm_c = 1.0;  // Geman-McClure constant (GTSAM default 1)
   // Site for the WGS84 normal gravity: UWB anchor 1 (ground station).
   double latitude_deg = 63.3970192, ellipsoid_height = 139.928;
 };
@@ -92,9 +94,11 @@ static void print_usage(const char* prog) {
       << "  --key-dt <s>              IMU-only keyframe interval (default 0.1)\n"
       << "  --acc-noise-scaling <s>   (default 33)\n"
       << "  --gyro-noise-scaling <s>  (default 100)\n"
-      << "  --df-sigma <deg>          DF az/el sigma (default 5)\n"
+      << "  --df-az-sigma <deg>       DF azimuth sigma (default 5)\n"
+      << "  --df-el-sigma <deg>       DF elevation sigma (default 5)\n"
       << "  --cs-sigma <m>            CS range sigma (default 3.5)\n"
-      << "  --uwb-sigma <m>           UWB range sigma (default 1.5)\n";
+      << "  --uwb-sigma <m>           UWB range sigma (default 1.5)\n"
+      << "  --gm-c <c>                Geman-McClure constant (default 1)\n";
 }
 
 static bool parse_args(int argc, char** argv, Options& o) {
@@ -124,9 +128,11 @@ static bool parse_args(int argc, char** argv, Options& o) {
     else if (a == "--key-dt") o.key_dt = std::stod(val());
     else if (a == "--acc-noise-scaling") o.acc_noise_scaling = std::stod(val());
     else if (a == "--gyro-noise-scaling") o.gyro_noise_scaling = std::stod(val());
-    else if (a == "--df-sigma") o.df_sigma_deg = std::stod(val());
+    else if (a == "--df-az-sigma") o.df_az_sigma_deg = std::stod(val());
+    else if (a == "--df-el-sigma") o.df_el_sigma_deg = std::stod(val());
     else if (a == "--cs-sigma") o.cs_sigma = std::stod(val());
     else if (a == "--uwb-sigma") o.uwb_sigma = std::stod(val());
+    else if (a == "--gm-c") o.gm_c = std::stod(val());
     else { std::cerr << "Unknown option " << a << "\n"; return false; }
   }
   if (o.data_dir.empty() || o.output_dir.empty() || o.start < 0 ||
@@ -387,14 +393,18 @@ int main(int argc, char** argv) {
       opts.gnss_sigma_h, opts.gnss_sigma_h, opts.gnss_sigma_v));
   auto head_noise =
       gtsam::noiseModel::Isotropic::Sigma(1, deg2rad(opts.head_sigma_deg));
-  auto df_base = gtsam::noiseModel::Isotropic::Sigma(1, deg2rad(opts.df_sigma_deg));
+  auto az_base =
+      gtsam::noiseModel::Isotropic::Sigma(1, deg2rad(opts.df_az_sigma_deg));
+  auto el_base =
+      gtsam::noiseModel::Isotropic::Sigma(1, deg2rad(opts.df_el_sigma_deg));
   auto cs_base = gtsam::noiseModel::Isotropic::Sigma(1, opts.cs_sigma);
   auto uwb_base = gtsam::noiseModel::Isotropic::Sigma(1, opts.uwb_sigma);
-  auto robust = [](const gtsam::SharedNoiseModel& m) -> gtsam::SharedNoiseModel {
+  auto robust = [&](const gtsam::SharedNoiseModel& m) -> gtsam::SharedNoiseModel {
     return gtsam::noiseModel::Robust::Create(
-        gtsam::noiseModel::mEstimator::GemanMcClure::Create(1.0), m);
+        gtsam::noiseModel::mEstimator::GemanMcClure::Create(opts.gm_c), m);
   };
-  auto df_noise = robust(df_base), cs_noise = robust(cs_base),
+  auto az_noise = robust(az_base), el_noise = robust(el_base),
+       cs_noise = robust(cs_base),
        uwb_noise = robust(uwb_base);
 
   // --- Priors ---
@@ -506,11 +516,11 @@ int main(int argc, char** argv) {
       using El = parnav::ElevationFactor<gtsam::Pose3>;
       using Rg = parnav::RangeFactor<gtsam::Pose3>;
       if (opts.mode == Mode::DfCs && e.src == Src::DfAz) {
-        meas.add(Az(key, df_noise, z, d.t_rn, d.R_rn));
-        meas_plain.add(Az(key, df_base, z, d.t_rn, d.R_rn));
+        meas.add(Az(key, az_noise, z, d.t_rn, d.R_rn));
+        meas_plain.add(Az(key, az_base, z, d.t_rn, d.R_rn));
       } else if (opts.mode == Mode::DfCs && e.src == Src::DfEl) {
-        meas.add(El(key, df_noise, z, d.t_rn, d.R_rn));
-        meas_plain.add(El(key, df_base, z, d.t_rn, d.R_rn));
+        meas.add(El(key, el_noise, z, d.t_rn, d.R_rn));
+        meas_plain.add(El(key, el_base, z, d.t_rn, d.R_rn));
       } else if (opts.mode == Mode::DfCs && e.src == Src::Cs && e.ch == 5) {
         meas.add(Rg(key, cs_noise, z, d.t_rn, d.R_rn));
         meas_plain.add(Rg(key, cs_base, z, d.t_rn, d.R_rn));

@@ -29,24 +29,36 @@ if [[ "${1:-}" = -e ]]; then
 fi
 cmake --build "$REPO/_build" --target run_bledar_plus -j8
 
-# flight mode start handover end
+# Measurement sigmas, one set per case. The values are the run_bledar
+# (BLEDAR) values: DF 5 deg, CS 3.5 m, UWB 1.5 m. The robust std of the
+# residuals against RTK (tune_bledar_plus_sigmas.py) is smaller (flight 4:
+# DF az/el 2.91/1.30 deg, CS 1.27 m, UWB 0.24 m; flight 2: DF 0.93/0.92 deg,
+# CS 23.3 m), but with these values and Geman-McClure c = 1 DF+CS diverges.
+# flight mode start handover end az_deg el_deg cs uwb
 CASES=(
-  "2 dfcs 1043 1193 1700"
-  "4 dfcs 236 286 1e12"
-  "4 cs 236 286 1e12"
-  "4 uwb 236 286 1e12"
+  "2 dfcs 1043 1193 1700 5 5 3.5 1.5"
+  "4 dfcs 236 286 1e12 5 5 3.5 1.5"
+  "4 cs 236 286 1e12 5 5 3.5 1.5"
+  "4 uwb 236 286 1e12 5 5 3.5 1.5"
 )
 PLOT=()
 for c in "${CASES[@]}"; do
-  read -r f mode t0 tho t1 <<<"$c"
+  read -r f mode t0 tho t1 saz sel scs suwb <<<"$c"
   out="$ROOT/results/f$f"
   mkdir -p "$out"
   echo "=== Flight $f, $mode"
   "$BIN" --data-dir "$ROOT/data/f$f" --output-dir "$out" --mode "$mode" \
-    --start "$t0" --handover "$tho" --end "$t1" | tee "$out/log_$mode.txt" | tail -2
+    --start "$t0" --handover "$tho" --end "$t1" --df-az-sigma "$saz" \
+    --df-el-sigma "$sel" --cs-sigma "$scs" --uwb-sigma "$suwb" | tee "$out/log_$mode.txt" | tail -2
   PLOT+=("$f:$mode:$tho")
 done
 
 "$REPO/.venv/bin/python" "$REPO/programs/scripts/plot_bledar_plus.py" \
   "$ROOT/results" "$ROOT/data" "$ROOT/paper" "$(IFS=,; echo "${PLOT[*]}")" |
   tee "$ROOT/results/summary.txt"
+
+# DOP along the RTK trajectory, with the RTK residual sigmas of each flight
+# (flight 2 uses the flight 4 CS sigma: its own CS is not usable).
+"$REPO/.venv/bin/python" "$REPO/programs/scripts/plot_bledar_plus_dop.py" \
+  "$ROOT/data" "$ROOT/paper" 2:1043:1193:1700:0.93:0.92:1.27,4:236:286:1160:2.91:1.30:1.27 |
+  tee -a "$ROOT/results/summary.txt"
