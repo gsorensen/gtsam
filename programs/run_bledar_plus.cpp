@@ -48,6 +48,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -99,7 +100,10 @@ struct Options {
   // --cs-gate-chance c: also reject when a random value in [0, P) would
   // pass the gate with probability 2 sqrt(g S) / P > c (prediction too
   // uncertain to choose the alias). 0 = off.
-  bool cs_raw = false;
+  // --cs-resolved (with --cs-raw): a raw range that the ambiguity resolver
+  // accepted (cs.csv) keeps the resolver alias; it is gated, but without
+  // the chance limit.
+  bool cs_raw = false, cs_resolved = false;
   double cs_gate = 0.0, cs_gate_chance = 0.0;
   // Constant range offsets [m], subtracted from the measured ranges: CS by
   // reflector R1..R5, UWB by anchor 1..5 (calibration against RTK).
@@ -125,6 +129,8 @@ static void print_usage(const char* prog) {
       << "  --uwb-sigma <m>           UWB range sigma (default 1.5)\n"
       << "  --gm-c <c>                Geman-McClure constant (default 1)\n"
       << "  --cs-raw                  CS from cs_raw.csv (no ambiguity resolution)\n"
+      << "  --cs-resolved             with --cs-raw: keep the resolver alias where\n"
+      << "                            cs.csv has the range\n"
       << "  --cs-gate <g>             nearest alias + NIS gate for CS (0 = off)\n"
       << "  --cs-gate-chance <c>      reject when 2 sqrt(g S)/P > c (0 = off)\n"
       << "  --cs-offsets o1,..,o5     CS range offsets R1..R5 [m] (default 0)\n"
@@ -165,6 +171,7 @@ static bool parse_args(int argc, char** argv, Options& o) {
     else if (a == "--uwb-sigma") o.uwb_sigma = std::stod(val());
     else if (a == "--gm-c") o.gm_c = std::stod(val());
     else if (a == "--cs-raw") o.cs_raw = true;
+    else if (a == "--cs-resolved") o.cs_resolved = true;
     else if (a == "--cs-gate") o.cs_gate = std::stod(val());
     else if (a == "--cs-gate-chance") o.cs_gate_chance = std::stod(val());
     else if (a == "--cs-offsets" || a == "--uwb-offsets") {
@@ -239,7 +246,8 @@ struct Event {
   double t;
   Src src;
   int ch;               // CS link (1..5) or UWB anchor (1..5); 0 otherwise
-  Eigen::Vector3d z;    // GNSS: NED; else z(0) = value
+  Eigen::Vector3d z;    // GNSS: NED; else z(0) = value (CS: z(1) = 1 if
+                        // the alias is known from the resolver)
 };
 
 struct Data {
@@ -252,7 +260,8 @@ struct Data {
 };
 
 static Data load_data(const std::string& dir, const double* cs_offset,
-                      const double* uwb_offset, const char* cs_file) {
+                      const double* uwb_offset, const char* cs_file,
+                      bool with_resolved) {
   Data d;
   auto path = [&](const char* f) { return dir + "/" + f; };
   for (const auto& r : read_csv(path("imu.csv"))) {
@@ -269,9 +278,19 @@ static Data load_data(const std::string& dir, const double* cs_offset,
     d.ev.push_back({r[0], Src::DfAz, 0, Eigen::Vector3d(r[1], 0, 0)});
     d.ev.push_back({r[0], Src::DfEl, 0, Eigen::Vector3d(r[2], 0, 0)});
   }
-  for (const auto& r : read_csv(path(cs_file)))
-    d.ev.push_back({r[0], Src::Cs, static_cast<int>(r[1]),
-                    Eigen::Vector3d(r[2] - cs_offset[static_cast<int>(r[1]) - 1], 0, 0)});
+  // Resolved ranges by (link, time in us), for --cs-resolved.
+  std::map<std::pair<int, long long>, double> resolved;
+  if (with_resolved)
+    for (const auto& r : read_csv(path("cs.csv")))
+      resolved[{static_cast<int>(r[1]), std::llround(r[0] * 1e6)}] = r[2];
+  for (const auto& r : read_csv(path(cs_file))) {
+    const int l = static_cast<int>(r[1]);
+    double z = r[2], known = 0.0;
+    const auto it = resolved.find({l, std::llround(r[0] * 1e6)});
+    if (it != resolved.end()) { z = it->second; known = 1.0; }
+    d.ev.push_back({r[0], Src::Cs, l,
+                    Eigen::Vector3d(z - cs_offset[l - 1], known, 0)});
+  }
   for (const auto& r : read_csv(path("uwb.csv")))
     d.ev.push_back({r[0], Src::Uwb, static_cast<int>(r[1]),
                     Eigen::Vector3d(r[2] - uwb_offset[static_cast<int>(r[1]) - 1], 0, 0)});
@@ -382,7 +401,8 @@ int main(int argc, char** argv) {
   const std::string tag = mode_tag[static_cast<int>(opts.mode)];
 
   Data d = load_data(opts.data_dir, opts.cs_offset, opts.uwb_offset,
-                     opts.cs_raw ? "cs_raw.csv" : "cs.csv");
+                     opts.cs_raw ? "cs_raw.csv" : "cs.csv",
+                     opts.cs_raw && opts.cs_resolved);
   const double g = normal_gravity_wgs84(deg2rad(opts.latitude_deg),
                                         opts.ellipsoid_height);
 
@@ -543,7 +563,7 @@ int main(int argc, char** argv) {
   bool first_after_outage = false;
   const bool gate_cs = opts.cs_gate > 0.0;
   const double kAliasPeriod = 299792458.0 / (2.0 * 1e6);  // CS, df = 1 MHz
-  struct PendingCs { double z; gtsam::Point3 p; int ch; };
+  struct PendingCs { double z; gtsam::Point3 p; int ch; bool known; };
   size_t n_cs_rejected = 0;
 
   for (size_t idx = i0 + 1; idx < d.t.size() && d.t[idx] <= opts.end; ++idx) {
@@ -600,7 +620,7 @@ int main(int argc, char** argv) {
         pending_cs.push_back({z, opts.mode == Mode::DfCs
                                      ? d.t_rn
                                      : d.anchors[anchor_of_link[e.ch] - 1],
-                              e.ch});
+                              e.ch, e.z(1) > 0.5});
         continue;
       } else if (opts.mode == Mode::DfCs && e.src == Src::Cs && e.ch == 5) {
         meas.add(Rg(key, cs_noise, z, d.t_rn, d.R_rn));
@@ -666,7 +686,8 @@ int main(int argc, char** argv) {
         for (const auto& c : pending_cs) {
           const double r_pred = (p_pred - c.p).norm();
           const double n_alias =
-              std::max(0.0, std::round((r_pred - c.z) / kAliasPeriod));
+              c.known ? 0.0
+                      : std::max(0.0, std::round((r_pred - c.z) / kAliasPeriod));
           const double zk = c.z + n_alias * kAliasPeriod;
           parnav::RangeFactor<gtsam::Pose3> f(X(k), cs_base, zk, c.p);
           std::vector<gtsam::Matrix> H(1);
@@ -675,7 +696,7 @@ int main(int argc, char** argv) {
                            opts.cs_sigma * opts.cs_sigma;
           const bool ok =
               e * e / S <= opts.cs_gate &&
-              (opts.cs_gate_chance <= 0.0 ||
+              (c.known || opts.cs_gate_chance <= 0.0 ||
                2.0 * std::sqrt(opts.cs_gate * S) / kAliasPeriod <= opts.cs_gate_chance);
           if (ok) {
             meas.add(parnav::RangeFactor<gtsam::Pose3>(X(k), cs_noise, zk, c.p));
