@@ -12,6 +12,9 @@
  *                               ground station)
  *                        cs   : CS ranges to the five reflectors R1..R5
  *                        uwb  : UWB ranges to the five anchors
+ *                        gnss : GNSS and heading with a repeated outage
+ *                               (--gnss-cycle), NIS of the first GNSS fix
+ *                               after each outage (IMU noise tuning)
  * The aiding factors have a Geman-McClure kernel, by default with the GTSAM
  * constant (c = 1, --gm-c).
  *
@@ -66,7 +69,7 @@ static inline double wrap_pi(double a) { return std::atan2(std::sin(a), std::cos
 // Options
 // ============================================================================
 
-enum class Mode { DfCs, Cs, Uwb };
+enum class Mode { DfCs, Cs, Uwb, Gnss };
 
 struct Options {
   std::string data_dir, output_dir;
@@ -74,10 +77,16 @@ struct Options {
   double start = -1.0, handover = -1.0, end = 1e12;  // [s] TOV; < 0: required
   double lag = 5.0;                                   // smoother lag [s]
   double key_dt = 0.1;  // IMU-only keyframe when no measurement for this [s]
-  // Datasheet white-noise inflation (in-flight vibration), as run_bledar.
-  double acc_noise_scaling = 33.0, gyro_noise_scaling = 100.0;
+  // Datasheet white-noise inflation (in-flight vibration). Tuned with
+  // --mode gnss (10 s outages, flights 2 and 4): at 3/30 the mean NIS of the
+  // first GNSS fix after an outage is 3.4 and 4.2 (chi2(3): 3). The run_bledar
+  // values 33/100 give 0.67 and 0.65.
+  double acc_noise_scaling = 3.0, gyro_noise_scaling = 30.0;
   // Measurement sigmas.
   double gnss_sigma_h = 0.5, gnss_sigma_v = 1.0;  // [m]
+  // --mode gnss (IMU noise tuning): after the handover, GNSS for gnss_on s,
+  // then no aiding for gnss_off s, repeated.
+  double gnss_on = 20.0, gnss_off = 10.0;
   double head_sigma_deg = 1.0;
   double df_az_sigma_deg = 5.0, df_el_sigma_deg = 5.0;  // as run_bledar
   double cs_sigma = 3.5, uwb_sigma = 1.5;
@@ -89,11 +98,14 @@ struct Options {
 static void print_usage(const char* prog) {
   std::cerr
       << "Usage: " << prog << " --data-dir <dir> --output-dir <dir>\n"
-      << "         --mode {dfcs|cs|uwb} --start <s> --handover <s> [--end <s>]\n"
+      << "         --mode {dfcs|cs|uwb|gnss} --start <s> --handover <s> [--end <s>]\n"
+      << "  --gnss-sigma <h,v>        GNSS sigma [m] (default 0.5,1.0)\n"
+      << "  --gnss-cycle <on,off>     gnss mode: GNSS on/off after the handover\n"
+      << "                            [s] (default 20,10)\n"
       << "  --lag <s>                 smoother lag (default 5)\n"
       << "  --key-dt <s>              IMU-only keyframe interval (default 0.1)\n"
-      << "  --acc-noise-scaling <s>   (default 33)\n"
-      << "  --gyro-noise-scaling <s>  (default 100)\n"
+      << "  --acc-noise-scaling <s>   (default 3)\n"
+      << "  --gyro-noise-scaling <s>  (default 30)\n"
       << "  --df-az-sigma <deg>       DF azimuth sigma (default 5)\n"
       << "  --df-el-sigma <deg>       DF elevation sigma (default 5)\n"
       << "  --cs-sigma <m>            CS range sigma (default 3.5)\n"
@@ -119,6 +131,7 @@ static bool parse_args(int argc, char** argv, Options& o) {
       if (m == "dfcs") o.mode = Mode::DfCs;
       else if (m == "cs") o.mode = Mode::Cs;
       else if (m == "uwb") o.mode = Mode::Uwb;
+      else if (m == "gnss") o.mode = Mode::Gnss;
       else { std::cerr << "Unknown --mode " << m << "\n"; return false; }
     }
     else if (a == "--start") o.start = std::stod(val());
@@ -133,6 +146,15 @@ static bool parse_args(int argc, char** argv, Options& o) {
     else if (a == "--cs-sigma") o.cs_sigma = std::stod(val());
     else if (a == "--uwb-sigma") o.uwb_sigma = std::stod(val());
     else if (a == "--gm-c") o.gm_c = std::stod(val());
+    else if (a == "--gnss-sigma") {
+      const std::string v = val();
+      o.gnss_sigma_h = std::stod(v.substr(0, v.find(',')));
+      o.gnss_sigma_v = std::stod(v.substr(v.find(',') + 1));
+    } else if (a == "--gnss-cycle") {
+      const std::string v = val();
+      o.gnss_on = std::stod(v.substr(0, v.find(',')));
+      o.gnss_off = std::stod(v.substr(v.find(',') + 1));
+    }
     else { std::cerr << "Unknown option " << a << "\n"; return false; }
   }
   if (o.data_dir.empty() || o.output_dir.empty() || o.start < 0 ||
@@ -328,7 +350,7 @@ static void static_calibrate(Data& d, double g, double& roll, double& pitch,
 int main(int argc, char** argv) {
   Options opts;
   if (!parse_args(argc, argv, opts)) return 1;
-  const char* mode_tag[] = {"dfcs", "cs", "uwb"};
+  const char* mode_tag[] = {"dfcs", "cs", "uwb", "gnss"};
   const std::string tag = mode_tag[static_cast<int>(opts.mode)];
 
   Data d = load_data(opts.data_dir);
@@ -489,6 +511,7 @@ int main(int argc, char** argv) {
   int k = 0;
   double t_last_key = d.t[i0];
   size_t n_used[6] = {0, 0, 0, 0, 0, 0};
+  bool first_after_outage = false;
 
   for (size_t idx = i0 + 1; idx < d.t.size() && d.t[idx] <= opts.end; ++idx) {
     const double t = d.t[idx];
@@ -499,11 +522,25 @@ int main(int argc, char** argv) {
     gtsam::NonlinearFactorGraph meas, meas_plain;
     std::vector<std::pair<Src, int>> meas_id;
     const bool aided = t >= opts.handover;
+    // gnss mode: inside the on part of the cycle after the handover?
+    const bool gnss_on =
+        opts.mode == Mode::Gnss && aided &&
+        std::fmod(t - opts.handover, opts.gnss_on + opts.gnss_off) < opts.gnss_on;
+    if (opts.mode == Mode::Gnss && aided && !gnss_on) first_after_outage = true;
     for (; ie < d.ev.size() && d.ev[ie].t <= t; ++ie) {
       const Event& e = d.ev[ie];
       const double z = e.z(0);
       const gtsam::Key key = X(k + 1);
-      if (!aided) {
+      if (gnss_on && e.src == Src::Gnss && first_after_outage) {
+        // First fix after an outage: GNSS NIS against the prediction.
+        meas.add(gtsam::GPSFactorArm(key, e.z, l_rear, gnss_noise));
+        meas_plain.add(gtsam::GPSFactorArm(key, e.z, l_rear, gnss_noise));
+        meas_id.emplace_back(e.src, 0);
+        n_used[0]++;
+        first_after_outage = false;
+        continue;
+      }
+      if (!aided || gnss_on) {
         if (e.src == Src::Gnss)
           meas.add(gtsam::GPSFactorArm(key, e.z, l_rear, gnss_noise));
         else if (e.src == Src::Head)
@@ -566,12 +603,17 @@ int main(int argc, char** argv) {
               meas_plain[m]);
           std::vector<gtsam::Matrix> H(1);
           const gtsam::Vector e = f->unwhitenedError(est, H);
-          const double sig = f->noiseModel()->sigmas()(0);
-          const double S = (H[0] * P * H[0].transpose())(0, 0) + sig * sig;
+          const gtsam::Vector sig = f->noiseModel()->sigmas();
+          const gtsam::Matrix Sm = H[0] * P * H[0].transpose() +
+                                   gtsam::Matrix(sig.cwiseAbs2().asDiagonal());
+          // Scalar: innovation and S; GNSS (3D): |e| and trace(S).
+          const double ev = e.size() == 1 ? e(0) : e.norm();
+          const double S = Sm.trace();
+          const double nis = e.dot(Sm.ldlt().solve(e));
           char buf[256];
           std::snprintf(buf, sizeof buf, "%.6f,%s,%d,%.6g,%.6g,%.6g\n", t,
                         src_name[static_cast<int>(meas_id[m].first)],
-                        meas_id[m].second, e(0), S, e(0) * e(0) / S);
+                        meas_id[m].second, ev, S, nis);
           nis_out << buf;
         }
         smoother.update(meas);
