@@ -91,6 +91,9 @@ struct Options {
   double df_az_sigma_deg = 5.0, df_el_sigma_deg = 5.0;  // as run_bledar
   double cs_sigma = 3.5, uwb_sigma = 1.5;
   double gm_c = 1.0;  // Geman-McClure constant (GTSAM default 1)
+  // Constant range offsets [m], subtracted from the measured ranges: CS by
+  // reflector R1..R5, UWB by anchor 1..5 (calibration against RTK).
+  double cs_offset[5] = {0, 0, 0, 0, 0}, uwb_offset[5] = {0, 0, 0, 0, 0};
   // Site for the WGS84 normal gravity: UWB anchor 1 (ground station).
   double latitude_deg = 63.3970192, ellipsoid_height = 139.928;
 };
@@ -110,7 +113,9 @@ static void print_usage(const char* prog) {
       << "  --df-el-sigma <deg>       DF elevation sigma (default 5)\n"
       << "  --cs-sigma <m>            CS range sigma (default 3.5)\n"
       << "  --uwb-sigma <m>           UWB range sigma (default 1.5)\n"
-      << "  --gm-c <c>                Geman-McClure constant (default 1)\n";
+      << "  --gm-c <c>                Geman-McClure constant (default 1)\n"
+      << "  --cs-offsets o1,..,o5     CS range offsets R1..R5 [m] (default 0)\n"
+      << "  --uwb-offsets o1,..,o5    UWB range offsets, anchors 1..5 [m]\n";
 }
 
 static bool parse_args(int argc, char** argv, Options& o) {
@@ -146,6 +151,12 @@ static bool parse_args(int argc, char** argv, Options& o) {
     else if (a == "--cs-sigma") o.cs_sigma = std::stod(val());
     else if (a == "--uwb-sigma") o.uwb_sigma = std::stod(val());
     else if (a == "--gm-c") o.gm_c = std::stod(val());
+    else if (a == "--cs-offsets" || a == "--uwb-offsets") {
+      double* dst = (a == "--cs-offsets") ? o.cs_offset : o.uwb_offset;
+      std::stringstream ss(val());
+      std::string tok;
+      for (int j = 0; j < 5 && std::getline(ss, tok, ','); ++j) dst[j] = std::stod(tok);
+    }
     else if (a == "--gnss-sigma") {
       const std::string v = val();
       o.gnss_sigma_h = std::stod(v.substr(0, v.find(',')));
@@ -224,7 +235,8 @@ struct Data {
   Eigen::Matrix3d R_rn;                // NED <- radio
 };
 
-static Data load_data(const std::string& dir) {
+static Data load_data(const std::string& dir, const double* cs_offset,
+                      const double* uwb_offset) {
   Data d;
   auto path = [&](const char* f) { return dir + "/" + f; };
   for (const auto& r : read_csv(path("imu.csv"))) {
@@ -243,10 +255,10 @@ static Data load_data(const std::string& dir) {
   }
   for (const auto& r : read_csv(path("cs.csv")))
     d.ev.push_back({r[0], Src::Cs, static_cast<int>(r[1]),
-                    Eigen::Vector3d(r[2], 0, 0)});
+                    Eigen::Vector3d(r[2] - cs_offset[static_cast<int>(r[1]) - 1], 0, 0)});
   for (const auto& r : read_csv(path("uwb.csv")))
     d.ev.push_back({r[0], Src::Uwb, static_cast<int>(r[1]),
-                    Eigen::Vector3d(r[2], 0, 0)});
+                    Eigen::Vector3d(r[2] - uwb_offset[static_cast<int>(r[1]) - 1], 0, 0)});
   std::stable_sort(d.ev.begin(), d.ev.end(),
                    [](const Event& a, const Event& b) { return a.t < b.t; });
   for (const auto& r : read_csv(path("anchors.csv")))
@@ -353,7 +365,7 @@ int main(int argc, char** argv) {
   const char* mode_tag[] = {"dfcs", "cs", "uwb", "gnss"};
   const std::string tag = mode_tag[static_cast<int>(opts.mode)];
 
-  Data d = load_data(opts.data_dir);
+  Data d = load_data(opts.data_dir, opts.cs_offset, opts.uwb_offset);
   const double g = normal_gravity_wgs84(deg2rad(opts.latitude_deg),
                                         opts.ellipsoid_height);
 
