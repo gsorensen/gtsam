@@ -124,6 +124,11 @@ struct Options {
   // Override the handover switch time (seconds). <0 means use the default
   // baked into handover_cfg() for the chosen --handover.
   double switch_time = -1.0;
+  // Tuning of the old ins_fgo multirotor_test (IFAC, January 2026): gyro
+  // white noise scaled by bias_scaling, q_p = 1e-40, PARS range sigma 1.5 m,
+  // Tukey threshold 3.6851.
+  bool legacy_tuning = false;
+  double smoother_lag = 5.0;  // [s]
 };
 
 namespace {
@@ -172,6 +177,10 @@ void print_usage(const char* prog) {
          "(default 1.0)\n"
       << "  --ground-temp-c <C>         ground-level air temperature [C];\n"
       << "                              sets T0_K (default 15 = std day)\n"
+      << "  --legacy-tuning             tuning of the old ins_fgo multirotor_test\n"
+      << "                              (gyro noise x bias-scaling, q_p 1e-40,\n"
+      << "                              PARS range sigma 1.5 m, Tukey 3.6851)\n"
+      << "  --smoother-lag <s>          fixed-lag window [s] (default 5)\n"
       << "  --switch-time <s>           override handover switch time "
          "[seconds]\n"
       << "  -h, --help\n";
@@ -296,6 +305,11 @@ bool parse_args(int argc, char** argv, Options& o) {
     } else if (a == "--switch-time") {
       if (!need(i, "--switch-time")) return false;
       o.switch_time = std::stod(argv[++i]);
+    } else if (a == "--legacy-tuning") {
+      o.legacy_tuning = true;
+    } else if (a == "--smoother-lag") {
+      if (!need(i, "--smoother-lag")) return false;
+      o.smoother_lag = std::stod(argv[++i]);
     } else {
       std::cerr << "Unknown arg: " << a << "\n";
       print_usage(argv[0]);
@@ -303,7 +317,8 @@ bool parse_args(int argc, char** argv, Options& o) {
     }
   }
   if (o.robust_threshold == 0.0) {
-    o.robust_threshold = (o.robust == Robust::Tukey) ? 4.6851 : 1.0;
+    const double tukey = o.legacy_tuning ? 3.6851 : 4.6851;
+    o.robust_threshold = (o.robust == Robust::Tukey) ? tukey : 1.0;
   }
   return true;
 }
@@ -485,7 +500,8 @@ void run_estimation(const MultirotorData& d, const Options& opts) {
   const double bias_scaling = opts.bias_scaling;
 
   const double q_v = std::pow(noise_scaling * vrw / 60.0, 2.0);
-  const double q_o = std::pow((noise_scaling * arw / 60.0) * deg2rad(1.0), 2.0);
+  const double gyro_scaling = opts.legacy_tuning ? bias_scaling : noise_scaling;
+  const double q_o = std::pow((gyro_scaling * arw / 60.0) * deg2rad(1.0), 2.0);
   const double q_b_v =
       (2.0 / T_acc) *
       std::pow(bias_scaling * bias_instability_acc * (g0 / 1000.0), 2.0);
@@ -493,7 +509,7 @@ void run_estimation(const MultirotorData& d, const Options& opts) {
       (2.0 / T_ars) *
       std::pow((bias_scaling * bias_instability_ars / 3600.0) * deg2rad(1.0),
                2.0);
-  const double q_p = 1e-3;
+  const double q_p = opts.legacy_tuning ? 1e-40 : 1e-3;
 
   // --- Preintegration params ---
   auto p = gtsam::PreintegrationCombinedParamsT<BIAS>::MakeSharedD(g0);
@@ -524,7 +540,8 @@ void run_estimation(const MultirotorData& d, const Options& opts) {
   // PARS noise models (1-d each; robust kernel applied if requested)
   auto pars_azi_base = gtsam::noiseModel::Isotropic::Sigma(1, deg2rad(5.0));
   auto pars_ele_base = gtsam::noiseModel::Isotropic::Sigma(1, deg2rad(5.0));
-  auto pars_range_base = gtsam::noiseModel::Isotropic::Sigma(1, 2.5);
+  auto pars_range_base = gtsam::noiseModel::Isotropic::Sigma(
+      1, opts.legacy_tuning ? 1.5 : 2.5);
   auto pars_azi_noise =
       wrap_robust(pars_azi_base, opts.robust, opts.robust_threshold);
   auto pars_ele_noise =
@@ -547,7 +564,11 @@ void run_estimation(const MultirotorData& d, const Options& opts) {
   const gtsam::Point3 p_imu_rover_b(0.153, -0.019, -0.302);
   const gtsam::Point3 p_imu_bm_b(-0.310, 0.156, -0.300);
   gtsam::Point3 baseline_body = p_imu_rover_b - p_imu_bm_b;
-  baseline_body *= -1;
+  if (!std::getenv("PARITY_NO_FLIP")) baseline_body *= -1;  // PARITY-TMP
+  if (std::getenv("PARITY_RRN_ID")) {                        // PARITY-TMP
+    R_rn.setIdentity();
+    pars_origin.setZero();
+  }
   if (opts.baseline_yaw_offset_deg != 0.0) {
     const double th = opts.baseline_yaw_offset_deg * M_PI / 180.0;
     baseline_body = gtsam::Rot3::Rz(th).rotate(baseline_body);
@@ -591,7 +612,7 @@ void run_estimation(const MultirotorData& d, const Options& opts) {
   isam_params.relinearizeSkip = 1;
   isam_params.relinearizeThreshold = 0.001;
   isam_params.findUnusedFactorSlots = true;
-  const double smoother_lag = 5.0;
+  const double smoother_lag = opts.smoother_lag;
   gtsam::IncrementalFixedLagSmoother smoother(smoother_lag, isam_params);
 
   gtsam::NonlinearFactorGraph graph;
@@ -622,6 +643,8 @@ void run_estimation(const MultirotorData& d, const Options& opts) {
   graph.addPrior<BIAS>(B(0), prior_bias, bias_noise);
   values.insert(B(0), prior_bias);
   timestamps[B(0)] = 0.0;
+  if (std::getenv("PARITY_T0"))  // PARITY-TMP: prior at the first data time
+    for (auto& kv : timestamps) kv.second = d.t.front();
   double baro_p0 = (opts.baro_p0_kpa > 0.0) ? opts.baro_p0_kpa : 101.29;
   const double baro_T0_K =
       parnav::BaroFactorKnownPoint<PoseParam>::T0_from_ground_temp_c(
@@ -667,7 +690,14 @@ void run_estimation(const MultirotorData& d, const Options& opts) {
   smoother.update(graph, values, timestamps);
 
   // --- Predict loop ---
-  auto preintegrated = std::make_shared<PIM>(p, prior_bias);
+  auto preintegrated = [&] {  // PARITY-TMP
+    if constexpr (!UseSE23)
+      return std::make_shared<PIM>(p, prior_bias,
+                                   Eigen::Matrix<double, 15, 15>::Zero(),
+                                   std::getenv("PARITY_GTSAM_INC") != nullptr);
+    else
+      return std::make_shared<PIM>(p, prior_bias);
+  }();
 
   using StateType =
       std::conditional_t<UseSE23, gtsam::Se23, gtsam::NavState>;
@@ -979,6 +1009,14 @@ void run_estimation(const MultirotorData& d, const Options& opts) {
       }
     } catch (const std::exception&) {
       // fall through with zeros
+    }
+    if (std::getenv("PARITY_BODY")) {  // PARITY-TMP: raw body-frame sigma
+      try {
+        gtsam::Matrix Cp = smoother.marginalCovariance(X(correction_count));
+        sa = Cp.diagonal().head<3>().cwiseSqrt();
+        if constexpr (UseSE23) sp = Cp.diagonal().segment<3>(6).cwiseSqrt();
+        else sp = Cp.diagonal().segment<3>(3).cwiseSqrt();
+      } catch (const std::exception&) {}
     }
     pos_sigma.back() = sp;
     vel_sigma.back() = sv;

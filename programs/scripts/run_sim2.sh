@@ -2,8 +2,12 @@
 # Sim 2 of the paper: long-range fixed-wing flight in ECEF (rotating WGS-84
 # Earth, J2 gravity) with a FOG IMU, GNSS at 1 Hz and four outages
 # (60/120/300/600 s), one IMU factor across each outage (gravity along the
-# path and the gravity gradient). SE_2(3) with the Ours covariance and the
-# full increment, for the two bias models (CB and GM).
+# path and the gravity gradient). Filters (METHODS), each for the two bias
+# models (CB and GM):
+#   ours     : SE_2(3), Ours covariance and full increment
+#   brossard : SE_2(3), Brossard covariance and simple increment
+#   eskf     : MEKF of ins_mekf with a standard ECEF strapdown
+#              (run_eskf_sim2.m)
 #   1. generate MC_RUNS input CSVs in DATA_DIR (run_longrange_ecef_simulation.m;
 #      about 16 GB for 100 runs),
 #   2. run the fixed-lag smoother: result CSVs and manifest in ROOT/results,
@@ -15,7 +19,9 @@
 #
 # Environment:
 #   MC_RUNS   Monte Carlo runs (default 100)
-#   ROOT      storage root (default /Volumes/T9/TAES/sim2_v2)
+#   ROOT      storage root (default /Volumes/T9/TAES/sim2_v3; sim2_v2: Ours
+#             only)
+#   METHODS   filters to run (default "ours brossard eskf")
 #   DATA_DIR  input CSV dir (default parnav_ins_simulator/data)
 #   BIASES    bias models (default "cb gm")
 #   ANALYSIS_ONLY  1: skip steps 1, 2 and 5; analyse the existing results
@@ -26,7 +32,8 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BIN="${BIN:-$REPO/_build/programs/LongRangeFixedLagSmoother}"
 SIM_DIR="${SIM_DIR:-/Users/ghms/ws/ntnu/parnav_ins_simulator/ins_mekf}"
 MC_RUNS="${MC_RUNS:-100}"
-ROOT="${ROOT:-/Volumes/T9/TAES/sim2_v2}"
+ROOT="${ROOT:-/Volumes/T9/TAES/sim2_v3}"
+METHODS="${METHODS:-ours brossard eskf}"
 DATA_DIR="${DATA_DIR:-/Users/ghms/ws/ntnu/parnav_ins_simulator/data}"
 BIASES="${BIASES:-cb gm}"
 MATLAB="${MATLAB:-/Applications/MATLAB_R2025b.app/bin/matlab}"
@@ -53,21 +60,43 @@ run_longrange_ecef_simulation") 2>&1 | { grep -v "^Saved .*_noisy_biased" || tru
   echo "=== sim2: run" >&2
   find "$RES" -maxdepth 1 \( -name 'longrange_*.csv' -o -name 'log_*.log' \) -delete
   : > "$MANIFEST"
+  EMAN="$RES/eskf_manifest.tsv"; : > "$EMAN"
   for r in $(seq 1 "$MC_RUNS"); do
     run=$(printf '%02d' "$r")
     for bias in $BIASES; do
-      sfx="_Our-full_run${run}"
-      "$BIN" --imu fog --profile nominal --data-dir "$DATA_DIR" --run "$r" \
-        --preint se23 --bias "$bias" --covmethod ours --increment full \
-        --aiding-source gnss --frame ecef --full-cov --init-from-truth \
-        --output-dir "$RES/" --output-suffix "$sfx" \
-        > "$RES/log_${bias}${sfx}.log" 2>&1 \
-        || echo "FAIL: run $run $bias" >&2 &
-      printf '%s\t%s\t%s\t%s\t%s\n' "$run" SE23 "$bias" Our-full \
-        "$RES/longrange_${DTAG}_${bias}_se23${sfx}.csv" >> "$MANIFEST"
+      for meth in $METHODS; do
+        case "$meth" in
+          ours)     tag=Our-full;        fl="--covmethod ours --increment full" ;;
+          brossard) tag=Brossard-simple; fl="--covmethod brossard --increment simple" ;;
+          eskf)     tag=ESKF;            fl="" ;;
+          *) echo "Unknown method: $meth" >&2; exit 1 ;;
+        esac
+        sfx="_${tag}_run${run}"
+        if [[ "$meth" = eskf ]]; then
+          out="$RES/longrange_${DTAG}_${bias}_eskf${sfx}.csv"
+          printf '%s\t%s\t%s\n' \
+            "$DATA_DIR/longrange_${DTAG}_${run}_100Hz_noisy_biased_aided_at_1Hz_cpp.csv" \
+            "$out" "$bias" >> "$EMAN"
+        else
+          out="$RES/longrange_${DTAG}_${bias}_se23${sfx}.csv"
+          # shellcheck disable=SC2086
+          "$BIN" --imu fog --profile nominal --data-dir "$DATA_DIR" --run "$r" \
+            --preint se23 --bias "$bias" $fl \
+            --aiding-source gnss --frame ecef --full-cov --init-from-truth \
+            --output-dir "$RES/" --output-suffix "$sfx" \
+            > "$RES/log_${bias}${sfx}.log" 2>&1 \
+            || echo "FAIL: run $run $bias $meth" >&2 &
+        fi
+        printf '%s\t%s\t%s\t%s\t%s\n' "$run" SE23 "$bias" "$tag" "$out" >> "$MANIFEST"
+      done
     done
     wait
   done
+  if [[ -s "$EMAN" ]]; then
+    echo "=== sim2: ESKF" >&2
+    (cd "$SIM_DIR" && "$MATLAB" -batch "run_eskf_sim2('$EMAN')") 2>&1 \
+      | { grep -v "Warning: Directory\|arallel pool\|parpool" || true; } >&2
+  fi
 fi
 
 echo "=== sim2: analyse" >&2
@@ -75,10 +104,12 @@ echo "=== sim2: analyse" >&2
   "$MANIFEST" --out-dir "$RES" --table-dir "$ROOT/paper/tables" | tee "$RES/summary.txt"
 
 echo "=== sim2: figures" >&2
+# The GM/CB outage figure is for Ours only.
+awk -F'\t' '$4 == "Our-full"' "$MANIFEST" > "$RES/manifest_ours.tsv"
 "$MATLAB" -batch "addpath('$REPO/programs/scripts/matlab'); \
 plot_paper_nees_ml('$RES/nees_time.tsv', '$ROOT/paper/figures/sim2_nees', \
-[\"Sim 2\"], [\"Att\" \"Vel\" \"Pos\" \"AccB\" \"GyrB\"], [], [0.2 20]); \
-plot_gm_cb_outages_ml('$MANIFEST', 'sim2', '$ROOT/paper/figures')" 2>&1 \
+[], [\"Att\" \"Vel\" \"Pos\" \"AccB\" \"GyrB\"], [], [0.2 20], [], [], false, false); \
+plot_gm_cb_outages_ml('$RES/manifest_ours.tsv', 'sim2', '$ROOT/paper/figures')" 2>&1 \
   | { grep -v "Directory access" || true; } >&2
 
 if [[ "${ANALYSIS_ONLY:-0}" != 1 && "${KEEP_INPUTS:-0}" != 1 ]]; then

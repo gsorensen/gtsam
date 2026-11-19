@@ -159,6 +159,7 @@ class GTSAM_EXPORT PreintegratedCombinedMeasurementsGMT
       const Matrix3 R = predictedAttitude.matrix();
       J.block<3, 3>(6, 3) = -R.transpose() * skewSymmetric(*omega) * R;
     }
+    if (std::getenv("PARITY_OLDSIGN")) return preintMeasCov_;  // PARITY-TMP
     return J * preintMeasCov_ * J.transpose();
   }
 

@@ -224,12 +224,20 @@ struct Options {
   // (default, matches SE_2(3); DR reconstructs to 0 on *_exact), true = GTSAM's
   // native NavState::update (global-acc). Ignored for --preint se23.
   bool legacy_use_gtsam_increment = false;
+  // --nu-rot <c>: velocity rotation compensation of the IMU data,
+  // f <- f + c/2 dt (w x f), i.e. nu_rot = c/2 alpha x nu (Savage). The data
+  // has nu_rot = 0, which is correct for the full increment (c = 0); an
+  // increment rotated with the start-of-step R only needs c = 1.
+  double nu_rot = 0.0;
   bool rtk = false;  // --aiding-source rtk|gnss (default gnss)
   // --init-att-sigma r,p,y [deg]: draw the initial errors from the prior.
   // The start attitude is R_true * Exp(delta), delta ~ N(0, diag(sigma^2)),
   // and the start position/velocity get N(0, A_pos^2/A_vel^2) errors (CSV
   // sigmas); seed from --run. The prior uses the same sigmas. Off by default.
   gtsam::Vector3 init_att_sigma_deg = gtsam::Vector3::Zero();
+  // --print-init: print the drawn initial errors (body attitude [rad], position
+  // and velocity [m, m/s]) on one INIT_ERR line, then stop. For the ESKF.
+  bool print_init = false;
   double gnss_sigma_h = -1.0, gnss_sigma_v = -1.0;  // --gnss-sigma; <0: default
   std::string tag;        // --tag: replaces <grade>_<nom|obs> in output names
   bool full_cov = false;  // --full-cov: append the full 3x3 covariances
@@ -497,10 +505,19 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
     const gtsam::Vector3 delta(att_sigma(0) * nd(gen), att_sigma(1) * nd(gen),
                                att_sigma(2) * nd(gen));
     R0 = R0 * gtsam::Rot3::Expmap(delta);
+    const gtsam::Point3 pose0_truth_p = p0;
+    const gtsam::Vector3 v0_truth = v0;
     p0 += sd.A_pos() * gtsam::Vector3(nd(gen), nd(gen), nd(gen));
     v0 += sd.A_vel() * gtsam::Vector3(nd(gen), nd(gen), nd(gen));
     printf("Initial attitude error (body) [deg]: %.2f %.2f %.2f\n",
            rad2deg(delta(0)), rad2deg(delta(1)), rad2deg(delta(2)));
+    if (opts.print_init) {
+      const gtsam::Vector3 dp = p0 - pose0_truth_p, dv = v0 - v0_truth;
+      printf("INIT_ERR %.17g %.17g %.17g %.17g %.17g %.17g %.17g %.17g %.17g\n",
+             delta(0), delta(1), delta(2), dp(0), dp(1), dp(2), dv(0), dv(1),
+             dv(2));
+      return;
+    }
   }
   gtsam::Pose3 pose0(R0, p0);
 
@@ -681,6 +698,7 @@ void run_estimation(const SimulationData& sd, const Options& opts) {
   for (uint64_t idx = 1; idx < max_idx; ++idx) {
     Eigen::Vector3d f = imu_f.row(idx).transpose();
     Eigen::Vector3d w = imu_w.row(idx).transpose();
+    f += 0.5 * opts.nu_rot * dt * w.cross(f);
     preintegrated->integrateMeasurement(f, w, dt);
 
     bool is_update_step = (idx + 1) % aiding_stride == 0;
@@ -1164,9 +1182,11 @@ void print_usage(const char* prog) {
       << "                           changes before each outage (*_obs files;\n"
       << "                           nominal = *_nom files)\n"
       << "  --aiding {gnss|none}     aiding scheme (default: gnss)\n"
-      << "  --lag <s>                smoother lag (default 10)\n"
+      << "  --lag <s>                smoother lag (default 5)\n"
       << "  --init-att-sigma r,p,y   draw initial attitude errors with these\n"
       << "                           sigmas [deg] (and pos/vel from the CSV)\n"
+      << "  --print-init             print the drawn initial errors (INIT_ERR\n"
+      << "                           line) and stop\n"
       << "  --aiding-source {gnss|rtk}  aiding data set and default sigma:\n"
       << "                           gnss 1.5/3 m (default, *_gnss files),\n"
       << "                           rtk 0.02/0.04 m (original files)\n"
@@ -1187,6 +1207,9 @@ void print_usage(const char* prog) {
       << "  --covmethod {brossard|ours|vanloan}  se23 process-noise method\n"
       << "                           (default: ours)\n"
       << "  --increment {simple|full}  se23 increment model (default: full)\n"
+      << "  --nu-rot <c>             velocity rotation compensation of the\n"
+      << "                           IMU data: f += c/2 dt (w x f) (default 0;\n"
+      << "                           1 for an increment with the start R only)\n"
       << "  --legacy-increment {gtsam|full}  SE3/NavState increment: gtsam =\n"
       << "                             native NavState::update, full = piecewise\n"
       << "                             constant-body-IMU (default: full)\n"
@@ -1280,6 +1303,9 @@ bool parse_args(int argc, char** argv, Options& opts) {
         std::cerr << "Unknown --increment value: " << v << "\n";
         return false;
       }
+    } else if (a == "--nu-rot") {
+      if (!need_value(i, a)) return false;
+      opts.nu_rot = std::stod(argv[++i]);
     } else if (a == "--legacy-increment") {
       if (!need_value(i, a)) return false;
       std::string v = argv[++i];
@@ -1315,6 +1341,8 @@ bool parse_args(int argc, char** argv, Options& opts) {
         std::cerr << "--init-att-sigma expects r,p,y [deg]\n";
         return false;
       }
+    } else if (a == "--print-init") {
+      opts.print_init = true;
     } else if (a == "--gnss-sigma") {
       if (!need_value(i, a)) return false;
       if (std::sscanf(argv[++i], "%lf,%lf", &opts.gnss_sigma_h,

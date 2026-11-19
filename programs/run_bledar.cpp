@@ -174,12 +174,38 @@ struct Options {
   // GM in-window bias decay (both preints): true = debias step k with
   // exp(-t_k/tau) * b_i (default), false = frozen b_i. Ignored for --bias cb.
   bool gm_decay = true;
+  // --preint gtsam: the unmodified GTSAM 4.3 PreintegratedCombinedMeasurements
+  // and CombinedImuFactor (SE(3), CB only) instead of the fork's legacy sibling.
+  bool use_stock = false;
+  // --nu-rot c: velocity rotation compensation added to the IMU data before
+  // the preintegration, f <- f + c/2 dt (w x f), i.e. nu_rot = c/2 alpha x nu
+  // (Savage). c = 1 for an increment that rotates with the start-of-step
+  // attitude (gtsam, se23 simple); 0 for the full increment.
+  double nu_rot = 0.0;
+  // --imu-decimate N: IMU at 1/N of the data rate, by coning and sculling
+  // aggregation of N samples (decimate_imu). GNSS or PARS aiding.
+  int imu_decimate = 1;
+  // --inflight-offset: fixed in-flight offset (accel [mg] x3, gyro [deg/h] x3)
+  // in place of pass 1 of the in-flight calibration.
+  bool has_inflight_offset = false;
+  double inflight_offset[6] = {0, 0, 0, 0, 0, 0};
+  // --export-ekf <prefix>: write the preprocessed IMU, GNSS and PARS data
+  // (<prefix>_data.csv) and the initial state and noise (<prefix>_params.csv)
+  // for the EKFs, then stop (no smoother run).
+  std::string export_ekf;
 };
 
 static void print_usage(const char* prog) {
   std::cerr
       << "Usage: " << prog << " [options]\n"
-      << "  --preint {se3|se23}         state parameterisation (default se3)\n"
+      << "  --preint {se3|se23|gtsam}   state parameterisation (default se3);\n"
+      << "                              gtsam = unmodified GTSAM 4.3 (cb only)\n"
+      << "  --nu-rot <c>                add c/2 dt (w x f) to f (default 0)\n"
+      << "  --imu-decimate <N>          IMU at 1/N rate, coning/sculling\n"
+      << "                              aggregation (default 1; gnss or pars)\n"
+      << "  --inflight-offset ax,ay,az,gx,gy,gz  fixed in-flight offset\n"
+      << "                              [mg, deg/h] in place of pass 1\n"
+      << "  --export-ekf <prefix>       write the EKF input files and stop\n"
       << "  --bias   {cb|gm}            bias model (default cb)\n"
       << "  --bias-tau-acc <s>         GM accel-bias correlation time "
          "(default 3600)\n"
@@ -290,7 +316,30 @@ static bool parse_args(int argc, char** argv, Options& o) {
       std::string v = argv[++i];
       if (v == "se23") o.use_se23 = true;
       else if (v == "se3" || v == "legacy") o.use_se23 = false;
+      else if (v == "gtsam") { o.use_se23 = false; o.use_stock = true; }
       else { std::cerr << "Unknown --preint " << v << "\n"; return false; }
+    } else if (a == "--nu-rot") {
+      if (!need(i, "--nu-rot")) return false;
+      o.nu_rot = std::stod(argv[++i]);
+    } else if (a == "--imu-decimate") {
+      if (!need(i, "--imu-decimate")) return false;
+      o.imu_decimate = std::stoi(argv[++i]);
+      if (o.imu_decimate < 1) {
+        std::cerr << "--imu-decimate expects N >= 1\n";
+        return false;
+      }
+    } else if (a == "--inflight-offset") {
+      if (!need(i, "--inflight-offset")) return false;
+      double* x = o.inflight_offset;
+      if (std::sscanf(argv[++i], "%lf,%lf,%lf,%lf,%lf,%lf", &x[0], &x[1], &x[2],
+                      &x[3], &x[4], &x[5]) != 6) {
+        std::cerr << "--inflight-offset expects ax,ay,az,gx,gy,gz\n";
+        return false;
+      }
+      o.has_inflight_offset = true;
+    } else if (a == "--export-ekf") {
+      if (!need(i, "--export-ekf")) return false;
+      o.export_ekf = argv[++i];
     } else if (a == "--bias") {
       if (!need(i, "--bias")) return false;
       std::string v = argv[++i];
@@ -732,6 +781,80 @@ static std::optional<Data> load_data(const std::string& base_path) {
   return d;
 }
 
+// --imu-decimate: IMU at 1/n of the data rate. New sample j spans the data
+// samples (j-1)n+1 .. jn. Angle and velocity increments with the coning term
+// beta and the sculling term nu_scul (Savage 1998, Algorithm 2; as
+// coning_sculling in run_takeoff_mems_simulation.m): w = (alpha + beta)/T and
+// f = (nu + nu_scul)/T, nu_rot = 0. An RTK sample in the block goes to the
+// block end (time shift below n data samples); so do the DF and CS samples
+// (PARS). The UWB data are not kept.
+static void decimate_imu(Data& d, int n) {
+  const size_t N = d.t.size(), M = (N - 1) / n + 1;
+  std::vector<double> t(M);
+  std::vector<Eigen::Vector3d> f(M), w(M), z(M, Eigen::Vector3d::Zero()),
+      bl(M, Eigen::Vector3d::Zero());
+  std::vector<int> rtk(M, 0), df(M, 0), cs(M, 0);
+  std::vector<double> azi(M, 0.0), ele(M, 0.0), rng(M, 0.0);
+  t[0] = d.t[0];
+  f[0] = d.f_m[0];
+  w[0] = d.w_m[0];
+  rtk[0] = d.rtk_idx[0];
+  z[0] = d.z_rtk[0];
+  bl[0] = d.baseline[0];
+  Eigen::Vector3d da_prev = Eigen::Vector3d::Zero(), dv_prev = Eigen::Vector3d::Zero();
+  for (size_t j = 1; j < M; ++j) {
+    Eigen::Vector3d a = Eigen::Vector3d::Zero(), v = Eigen::Vector3d::Zero();
+    Eigen::Vector3d beta = Eigen::Vector3d::Zero(), scul = Eigen::Vector3d::Zero();
+    for (size_t i = (j - 1) * n + 1; i <= j * n; ++i) {
+      const double dt = d.t[i] - d.t[i - 1];
+      const Eigen::Vector3d da = dt * d.w_m[i], dv = dt * d.f_m[i];
+      const Eigen::Vector3d a_prev = a, v_prev = v;
+      a += da;
+      v += dv;
+      beta += 0.5 * (a_prev + da_prev / 6.0).cross(da);
+      scul += 0.5 * ((a_prev + da_prev / 6.0).cross(dv) +
+                     (v_prev + dv_prev / 6.0).cross(da));
+      da_prev = da;
+      dv_prev = dv;
+      if (d.rtk_idx[i]) {
+        rtk[j] = 1;
+        z[j] = d.z_rtk[i];
+      }
+      if (d.baseline[i].norm() > 0.0) bl[j] = d.baseline[i];
+      if (d.df_idx[i]) {
+        df[j] = 1;
+        azi[j] = d.df_azi[i];
+        ele[j] = d.df_ele[i];
+      }
+      if (d.cs_idx[i]) {
+        cs[j] = 1;
+        rng[j] = d.cs_range[i];
+      }
+    }
+    t[j] = d.t[j * n];
+    const double T = t[j] - d.t[(j - 1) * n];
+    w[j] = (a + beta) / T;
+    f[j] = (v + scul) / T;
+  }
+  d.t = t;
+  d.f_m = f;
+  d.w_m = w;
+  d.rtk_idx = rtk;
+  d.z_rtk = z;
+  d.baseline = bl;
+  d.df_idx = df;
+  d.df_azi = azi;
+  d.df_ele = ele;
+  d.cs_idx = cs;
+  d.cs_range = rng;
+  for (int u = 0; u < Data::NUM_UWB; ++u) {
+    d.uwb_idx[u].assign(M, 0);
+    d.uwb_range[u].assign(M, 0.0);
+  }
+  printf("IMU decimation: %d -> %zu samples (1/%d), coning/sculling\n",
+         static_cast<int>(N), M, n);
+}
+
 // ============================================================================
 // GPS factor on ExtendedPose3 (position-only)
 // ============================================================================
@@ -776,13 +899,21 @@ static Eigen::Vector3d interp_rtk(const std::vector<double>& rt,
 
 // bias_log: if not null, log (t, bias) after each update and write no output
 // (pass 1 of the in-flight calibration).
-template <class BIAS, bool UseSE23>
+// Stock: the unmodified GTSAM 4.3 PreintegratedCombinedMeasurements and
+// CombinedImuFactor (ConstantBias) instead of the fork's legacy sibling.
+template <class BIAS, bool UseSE23, bool Stock = false>
 void run_estimation(
     const Data& d, const Options& opts,
     std::vector<std::pair<double, gtsam::Vector6>>* bias_log = nullptr) {
-  using PIMLegacy = gtsam::PreintegratedCombinedMeasurementsGMT<
-      gtsam::ManifoldPreintegrationT<BIAS>, BIAS>;
-  using FactorLegacy = gtsam::CombinedImuFactorGMT<PIMLegacy, BIAS>;
+  using PIMLegacy = std::conditional_t<
+      Stock, gtsam::PreintegratedCombinedMeasurements,
+      gtsam::PreintegratedCombinedMeasurementsGMT<
+          gtsam::ManifoldPreintegrationT<BIAS>, BIAS>>;
+  using FactorLegacy =
+      std::conditional_t<Stock, gtsam::CombinedImuFactor,
+                         gtsam::CombinedImuFactorGMT<PIMLegacy, BIAS>>;
+  using Params = std::conditional_t<Stock, gtsam::PreintegrationCombinedParams,
+                                    gtsam::PreintegrationCombinedParamsT<BIAS>>;
   using PIMSE23 = gtsam::PreintegratedCombinedMeasurements2T<
       gtsam::ManifoldPreintegrationSE23<BIAS>, BIAS>;
   using FactorSE23 = gtsam::CombinedImuFactor2T<PIMSE23, BIAS>;
@@ -834,7 +965,7 @@ void run_estimation(
       kIsGM ? (2.0 / T_ars) * P_inf_o
             : P_inf_o * (1.0 - std::exp(-2.0 * t_eval / T_ars)) / t_eval;
 
-  auto p = gtsam::PreintegrationCombinedParamsT<BIAS>::MakeSharedD(opts.gravity);
+  auto p = Params::MakeSharedD(opts.gravity);
   p->accelerometerCovariance = gtsam::Matrix3(sig_v.cwiseAbs2().asDiagonal());
   p->gyroscopeCovariance = gtsam::Matrix3(sig_o.cwiseAbs2().asDiagonal());
   p->integrationCovariance = gtsam::I_3x3 * 1e-40;
@@ -848,9 +979,11 @@ void run_estimation(
   R_GNSS_pos(2, 2) = opts.gnss_sigma_v * opts.gnss_sigma_v;
   auto gnss_noise = gtsam::noiseModel::Diagonal::Variances(R_GNSS_pos.diagonal());
 
-  auto pars_azi_base = gtsam::noiseModel::Isotropic::Sigma(1, deg2rad(5.0));
-  auto pars_ele_base = gtsam::noiseModel::Isotropic::Sigma(1, deg2rad(5.0));
-  auto pars_range_base = gtsam::noiseModel::Isotropic::Sigma(1, 3.5);
+  const double pars_sig_az = deg2rad(5.0), pars_sig_el = deg2rad(5.0),
+               pars_sig_ra = 3.5;
+  auto pars_azi_base = gtsam::noiseModel::Isotropic::Sigma(1, pars_sig_az);
+  auto pars_ele_base = gtsam::noiseModel::Isotropic::Sigma(1, pars_sig_el);
+  auto pars_range_base = gtsam::noiseModel::Isotropic::Sigma(1, pars_sig_ra);
   auto uwb_base = gtsam::noiseModel::Isotropic::Sigma(1, 1.5);
 
   const double k_az = (opts.robust == Robust::Tukey) ? 4.6851 : 0.9;
@@ -937,6 +1070,77 @@ void run_estimation(
        A_gyro_bias, A_gyro_bias, A_gyro_bias)
           .finished());
 
+  // --- EKF input export (--export-ekf): the IMU after calibration and
+  // decimation (no nu_rot), the GNSS and PARS data with the handover and
+  // outage gates of the smoother, the initial state, the noise and the PARS
+  // geometry of this smoother. No smoother run.
+  if (!opts.export_ekf.empty() && !bias_log) {
+    if (opts.aiding == Aiding::Uwb || opts.earth_rate || i0 != 0) {
+      std::cerr << "--export-ekf needs --aiding gnss or pars, no earth rate "
+                   "and no --start-time\n";
+      return;
+    }
+    std::ofstream fd(opts.export_ekf + "_data.csv");
+    fd << "t,fx,fy,fz,wx,wy,wz,gnss,zn,ze,zd,df,azi,ele,cs,range\n";
+    for (size_t i = 0; i < d.t.size(); ++i) {
+      const bool pars = opts.aiding == Aiding::Pars &&
+                        d.t[i] - d.t[0] >= opts.switch_time;
+      bool use = !pars && d.rtk_idx[i] != 0;
+      bool use_df = pars && d.df_idx[i] != 0, use_cs = pars && d.cs_idx[i] != 0;
+      for (const auto& [t0, len] : opts.outages)
+        if (d.t[i] >= t0 && d.t[i] < t0 + len) use = use_df = use_cs = false;
+      char buf[512];
+      if (d.rtk_idx[i])
+        snprintf(buf, sizeof(buf),
+                 "%.9f,%.12e,%.12e,%.12e,%.12e,%.12e,%.12e,%d,%.6f,%.6f,%.6f\n",
+                 d.t[i], d.f_m[i].x(), d.f_m[i].y(), d.f_m[i].z(), d.w_m[i].x(),
+                 d.w_m[i].y(), d.w_m[i].z(), use ? 1 : 0, d.z_rtk[i].x(),
+                 d.z_rtk[i].y(), d.z_rtk[i].z());
+      else
+        snprintf(buf, sizeof(buf),
+                 "%.9f,%.12e,%.12e,%.12e,%.12e,%.12e,%.12e,0,NaN,NaN,NaN\n",
+                 d.t[i], d.f_m[i].x(), d.f_m[i].y(), d.f_m[i].z(), d.w_m[i].x(),
+                 d.w_m[i].y(), d.w_m[i].z());
+      std::string row(buf);
+      row.pop_back();  // newline
+      snprintf(buf, sizeof(buf), ",%d,%.9f,%.9f,%d,%.6f\n", use_df ? 1 : 0,
+               d.df_azi[i], d.df_ele[i], use_cs ? 1 : 0, d.cs_range[i]);
+      fd << row << buf;
+    }
+    const gtsam::Quaternion q0 = R0.toQuaternion();
+    std::ofstream fp(opts.export_ekf + "_params.csv");
+    fp << "g,qw,qx,qy,qz,pn,pe,pd,vn,ve,vd,sig_att_r,sig_att_p,sig_att_y,"
+          "sig_vel,sig_pos_h,sig_pos_d,sig_ba_xy,sig_ba_z,sig_bg,"
+          "sig_v_x,sig_v_y,sig_v_z,sig_o_x,sig_o_y,sig_o_z,q_ba,q_bg,"
+          "gnss_h,gnss_v,r11,r12,r13,r21,r22,r23,r31,r32,r33,tn,te,td,"
+          "sig_az,sig_el,sig_ra,k_nt\n";
+    char buf[1024];
+    snprintf(buf, sizeof(buf),
+             "%.9f,%.15f,%.15f,%.15f,%.15f,%.9f,%.9f,%.9f,%.9f,%.9f,%.9f,"
+             "%.12e,%.12e,%.12e,%.12e,%.12e,%.12e,%.12e,%.12e,%.12e,"
+             "%.12e,%.12e,%.12e,%.12e,%.12e,%.12e,%.12e,%.12e,%.6f,%.6f\n",
+             opts.gravity, q0.w(), q0.x(), q0.y(), q0.z(), p0.x(), p0.y(),
+             p0.z(), v0.x(), v0.y(), v0.z(), A_att_rp, A_att_p, A_yaw, A_vel,
+             A_pos, A_pos_z, A_acc_bias_xy, A_acc_bias_z, A_gyro_bias, sig_v(0),
+             sig_v(1), sig_v(2), sig_o(0), sig_o(1), sig_o(2), q_b_v, q_b_o,
+             opts.gnss_sigma_h, opts.gnss_sigma_v);
+    std::string prow(buf);
+    prow.pop_back();  // newline
+    // PARS: NED <- radio rotation (row major) and origin, the sigmas of the
+    // PARS factors, and the natural-test threshold of the EKFs (chi-square,
+    // 1 dof, 95 %).
+    snprintf(buf, sizeof(buf),
+             ",%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,"
+             "%.12e,%.12e,%.12e,%.4f\n",
+             R_rn(0, 0), R_rn(0, 1), R_rn(0, 2), R_rn(1, 0), R_rn(1, 1),
+             R_rn(1, 2), R_rn(2, 0), R_rn(2, 1), R_rn(2, 2), t_rn.x(), t_rn.y(),
+             t_rn.z(), pars_sig_az, pars_sig_el, pars_sig_ra, 3.841);
+    fp << prow << buf;
+    printf("Wrote %s_data.csv and %s_params.csv\n", opts.export_ekf.c_str(),
+           opts.export_ekf.c_str());
+    return;
+  }
+
   // --- Smoother ---
   gtsam::ISAM2Params isam_params;
   // GTSAM 4.3.0 default CHOLESKY throws Indeterminate on the combined IMU+bias
@@ -995,12 +1199,14 @@ void run_estimation(
     preintegrated = std::make_shared<PIM>(
         p, prior_bias, Eigen::Matrix<double, 15, 15>::Zero(), opts.increment,
         opts.cov_method);
+  } else if constexpr (Stock) {
+    preintegrated = std::make_shared<PIM>(p, prior_bias);
   } else {
     preintegrated = std::make_shared<PIM>(
         p, prior_bias, Eigen::Matrix<double, 15, 15>::Zero(),
         opts.legacy_use_gtsam_increment);
   }
-  preintegrated->setGMInWindowDecay(opts.gm_decay);
+  if constexpr (!Stock) preintegrated->setGMInWindowDecay(opts.gm_decay);
   StateType prev_state = [&] {
     if constexpr (UseSE23) return gtsam::Se23(R0, v0, p0);
     else return gtsam::NavState(pose0, v0);
@@ -1039,9 +1245,24 @@ void run_estimation(
   auto propagated_sigmas = [&](Eigen::Vector3d& ps, Eigen::Vector3d& vs,
                                Eigen::Vector3d& as, const gtsam::Rot3& R) {
     const auto C = preintegrated->preintMeasCov();
-    const Eigen::Matrix3d att_c = C.template block<3, 3>(0, 0);
+    Eigen::Matrix3d att_c = C.template block<3, 3>(0, 0);
     Eigen::Matrix3d pos_c, vel_c;
-    if constexpr (UseSE23) {
+    if constexpr (Stock) {
+      // GTSAM TangentPreintegration: [theta, pos, vel] in the frame of
+      // keyframe i, theta in tangent coordinates. Exp(theta + d) =
+      // Exp(theta) Exp(J_r(theta) d), so J_r maps d to the body frame at j;
+      // position and velocity rotate with the attitude at keyframe i.
+      const Eigen::Matrix3d Jr =
+          gtsam::Rot3::ExpmapDerivative(preintegrated->theta());
+      att_c = Jr * att_c * Jr.transpose();
+      pos_c = C.template block<3, 3>(3, 3);
+      vel_c = C.template block<3, 3>(6, 6);
+      const Eigen::Matrix3d Ri = prev_state.attitude().matrix();
+      vs = (last_vel_cov + Ri * vel_c * Ri.transpose()).diagonal().cwiseSqrt();
+      ps = parnav::sigmaNed(prev_state.attitude(), last_pos_cov + pos_c);
+      as = parnav::sigmaEuler(R, last_att_cov + att_c);
+      return;
+    } else if constexpr (UseSE23) {
       vel_c = C.template block<3, 3>(3, 3);
       pos_c = C.template block<3, 3>(6, 6);
       vs = parnav::sigmaNed(R, last_vel_cov + vel_c);
@@ -1075,7 +1296,9 @@ void run_estimation(
           R_now = prev_state.attitude() * preintegrated->deltaRij();
         w_use -= R_now.unrotate(w_ie_n);
       }
-      preintegrated->integrateMeasurement(d.f_m[idx], w_use, dt);
+      const Eigen::Vector3d f_use =
+          d.f_m[idx] + 0.5 * opts.nu_rot * dt * w_use.cross(d.f_m[idx]);
+      preintegrated->integrateMeasurement(f_use, w_use, dt);
 
       // Which measurements fire this tick. For pars/uwb we bootstrap with
       // GNSS (RTK) until switch_time, then hand over to the target aiding.
@@ -1289,7 +1512,7 @@ void run_estimation(
   // --- Write result CSV in the plot_3sigma.py column layout ---
   const std::string bias_tag =
       std::is_same_v<BIAS, gtsam::imuBias::GaussMarkovBias> ? "gm" : "cb";
-  const std::string se23_tag = UseSE23 ? "_se23" : "";
+  const std::string se23_tag = UseSE23 ? "_se23" : Stock ? "_gtsam" : "";
   const std::string out_file =
       opts.output_dir + "bledar_" + bias_tag + se23_tag + ".csv";
   std::ofstream out(out_file);
@@ -1371,6 +1594,9 @@ static bool inflight_calibrate(Data& d, const Options& opts) {
     return false;
   }
   const gtsam::Vector6 db = sum / static_cast<double>(n);
+  const double r2dh_ = 180.0 / M_PI * 3600.0, mg_ = 9.80665e-3;
+  printf("INFLIGHT_OFFSET %.9g,%.9g,%.9g,%.9g,%.9g,%.9g\n", db(0) / mg_,
+         db(1) / mg_, db(2) / mg_, db(3) * r2dh_, db(4) * r2dh_, db(5) * r2dh_);
   for (size_t i = 0; i < d.t.size(); ++i)
     if (d.t[i] >= d.t_motor) {
       d.f_m[i] -= db.head<3>();
@@ -1425,7 +1651,20 @@ int main(int argc, char** argv) {
                         earth_rate_ned(opts.latitude_deg), opts.earth_rate,
                         opts.baseline_body_yaw_deg * M_PI / 180.0))
     return 1;
-  if (opts.inflight_calib) {
+  if (opts.inflight_calib && opts.has_inflight_offset) {
+    // Fixed offset (--inflight-offset), applied as pass 1 would apply it.
+    const double* x = opts.inflight_offset;
+    const double mg = 9.80665e-3, dh = M_PI / 180.0 / 3600.0;
+    const Eigen::Vector3d da(x[0] * mg, x[1] * mg, x[2] * mg);
+    const Eigen::Vector3d dg(x[3] * dh, x[4] * dh, x[5] * dh);
+    for (size_t i = 0; i < data->t.size(); ++i)
+      if (data->t[i] >= data->t_motor) {
+        data->f_m[i] -= da;
+        data->w_m[i] -= dg;
+      }
+    printf("In-flight calibration: fixed offset from motor start %.1f s\n",
+           data->t_motor);
+  } else if (opts.inflight_calib) {
     try {
       if (!inflight_calibrate(*data, opts)) return 1;
     } catch (const std::exception& e) {
@@ -1433,11 +1672,24 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
+  if (opts.imu_decimate > 1) {
+    if (opts.aiding == Aiding::Uwb) {
+      std::cerr << "--imu-decimate supports only --aiding gnss or pars\n";
+      return 1;
+    }
+    decimate_imu(*data, opts.imu_decimate);
+  }
+  if (opts.use_stock && opts.use_gm) {
+    std::cerr << "--preint gtsam supports only --bias cb\n";
+    return 1;
+  }
 
   try {
     using CB = gtsam::imuBias::ConstantBias;
     using GM = gtsam::imuBias::GaussMarkovBias;
-    if (opts.use_se23 && opts.use_gm)
+    if (opts.use_stock)
+      run_estimation<CB, false, true>(*data, opts);
+    else if (opts.use_se23 && opts.use_gm)
       run_estimation<GM, true>(*data, opts);
     else if (opts.use_se23)
       run_estimation<CB, true>(*data, opts);

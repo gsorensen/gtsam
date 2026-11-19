@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # Copy the paper files of Sim 1 and Sim 2 from the T9 drive to the Overleaf
 # project:
-#   /Volumes/T9/TAES/<sim>_v2/paper/tables/*.tex   -> <Overleaf>/tables/<sim>/
-#   /Volumes/T9/TAES/<sim>_v2/paper/figures/*.pdf  -> <Overleaf>/figures/<sim>/
-# (<sim>_v2: the consolidated runs of run_sim1.sh and run_sim2.sh)
+#   /Volumes/T9/TAES/<sim>_<ver>/paper/tables/*.tex   -> <Overleaf>/tables/<sim>/
+#   /Volumes/T9/TAES/<sim>_<ver>/paper/figures/*.pdf  -> <Overleaf>/figures/<sim>/
+# (sim1_v6: the v5 IMU data (coning/sculling, the nu_rot of each mechanisation
+# in the filters), GTSAM, Brossard, Ours, Van Loan, LIEKF and ESKF, runs 77 and
+# 82 left out;
+# sim2_v3: Ours, Brossard and the ECEF ESKF, CB and GM, from run_sim2.sh)
 # The folders are made on the first real run. Same rules as
 # sync_longrange_to_overleaf.sh, which does the copy.
 #
@@ -24,6 +27,7 @@ SIMS=("$@"); [[ ${#SIMS[@]} -gt 0 ]] || SIMS=(sim1 sim2)
 for sim in "${SIMS[@]}"; do
   case "$sim" in sim1|sim2) ;; *) echo "Unknown sim: $sim (expected sim1|sim2)" >&2; exit 1 ;; esac
   echo "=== $sim"
-  SRC="$T9_ROOT/${sim}_v2" TABLE_SUBDIR="tables/$sim" FIGURE_SUBDIR="figures/$sim" \
+  case "$sim" in sim1) ver=v6 ;; sim2) ver=v3 ;; esac
+  SRC="$T9_ROOT/${sim}_${ver}" TABLE_SUBDIR="tables/$sim" FIGURE_SUBDIR="figures/$sim" \
     "$HERE/sync_longrange_to_overleaf.sh" ${DRY[@]+"${DRY[@]}"}
 done
