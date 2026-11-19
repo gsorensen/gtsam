@@ -91,6 +91,16 @@ struct Options {
   double df_az_sigma_deg = 5.0, df_el_sigma_deg = 5.0;  // as run_bledar
   double cs_sigma = 3.5, uwb_sigma = 1.5;
   double gm_c = 1.0;  // Geman-McClure constant (GTSAM default 1)
+  // --cs-raw: CS ranges from cs_raw.csv (in [0, P), no ambiguity resolution).
+  // --cs-gate g > 0: each CS range takes the alias r + kP nearest to the
+  // predicted range and is used only if its NIS against the prediction is
+  // at most g (chi2(1): 6.63 = 99 %). Rejected ranges are logged as
+  // cs_rejected in the NIS file.
+  // --cs-gate-chance c: also reject when a random value in [0, P) would
+  // pass the gate with probability 2 sqrt(g S) / P > c (prediction too
+  // uncertain to choose the alias). 0 = off.
+  bool cs_raw = false;
+  double cs_gate = 0.0, cs_gate_chance = 0.0;
   // Constant range offsets [m], subtracted from the measured ranges: CS by
   // reflector R1..R5, UWB by anchor 1..5 (calibration against RTK).
   double cs_offset[5] = {0, 0, 0, 0, 0}, uwb_offset[5] = {0, 0, 0, 0, 0};
@@ -114,6 +124,9 @@ static void print_usage(const char* prog) {
       << "  --cs-sigma <m>            CS range sigma (default 3.5)\n"
       << "  --uwb-sigma <m>           UWB range sigma (default 1.5)\n"
       << "  --gm-c <c>                Geman-McClure constant (default 1)\n"
+      << "  --cs-raw                  CS from cs_raw.csv (no ambiguity resolution)\n"
+      << "  --cs-gate <g>             nearest alias + NIS gate for CS (0 = off)\n"
+      << "  --cs-gate-chance <c>      reject when 2 sqrt(g S)/P > c (0 = off)\n"
       << "  --cs-offsets o1,..,o5     CS range offsets R1..R5 [m] (default 0)\n"
       << "  --uwb-offsets o1,..,o5    UWB range offsets, anchors 1..5 [m]\n";
 }
@@ -151,6 +164,9 @@ static bool parse_args(int argc, char** argv, Options& o) {
     else if (a == "--cs-sigma") o.cs_sigma = std::stod(val());
     else if (a == "--uwb-sigma") o.uwb_sigma = std::stod(val());
     else if (a == "--gm-c") o.gm_c = std::stod(val());
+    else if (a == "--cs-raw") o.cs_raw = true;
+    else if (a == "--cs-gate") o.cs_gate = std::stod(val());
+    else if (a == "--cs-gate-chance") o.cs_gate_chance = std::stod(val());
     else if (a == "--cs-offsets" || a == "--uwb-offsets") {
       double* dst = (a == "--cs-offsets") ? o.cs_offset : o.uwb_offset;
       std::stringstream ss(val());
@@ -236,7 +252,7 @@ struct Data {
 };
 
 static Data load_data(const std::string& dir, const double* cs_offset,
-                      const double* uwb_offset) {
+                      const double* uwb_offset, const char* cs_file) {
   Data d;
   auto path = [&](const char* f) { return dir + "/" + f; };
   for (const auto& r : read_csv(path("imu.csv"))) {
@@ -253,7 +269,7 @@ static Data load_data(const std::string& dir, const double* cs_offset,
     d.ev.push_back({r[0], Src::DfAz, 0, Eigen::Vector3d(r[1], 0, 0)});
     d.ev.push_back({r[0], Src::DfEl, 0, Eigen::Vector3d(r[2], 0, 0)});
   }
-  for (const auto& r : read_csv(path("cs.csv")))
+  for (const auto& r : read_csv(path(cs_file)))
     d.ev.push_back({r[0], Src::Cs, static_cast<int>(r[1]),
                     Eigen::Vector3d(r[2] - cs_offset[static_cast<int>(r[1]) - 1], 0, 0)});
   for (const auto& r : read_csv(path("uwb.csv")))
@@ -365,7 +381,8 @@ int main(int argc, char** argv) {
   const char* mode_tag[] = {"dfcs", "cs", "uwb", "gnss"};
   const std::string tag = mode_tag[static_cast<int>(opts.mode)];
 
-  Data d = load_data(opts.data_dir, opts.cs_offset, opts.uwb_offset);
+  Data d = load_data(opts.data_dir, opts.cs_offset, opts.uwb_offset,
+                     opts.cs_raw ? "cs_raw.csv" : "cs.csv");
   const double g = normal_gravity_wgs84(deg2rad(opts.latitude_deg),
                                         opts.ellipsoid_height);
 
@@ -524,6 +541,10 @@ int main(int argc, char** argv) {
   double t_last_key = d.t[i0];
   size_t n_used[6] = {0, 0, 0, 0, 0, 0};
   bool first_after_outage = false;
+  const bool gate_cs = opts.cs_gate > 0.0;
+  const double kAliasPeriod = 299792458.0 / (2.0 * 1e6);  // CS, df = 1 MHz
+  struct PendingCs { double z; gtsam::Point3 p; int ch; };
+  size_t n_cs_rejected = 0;
 
   for (size_t idx = i0 + 1; idx < d.t.size() && d.t[idx] <= opts.end; ++idx) {
     const double t = d.t[idx];
@@ -532,6 +553,7 @@ int main(int argc, char** argv) {
     // Measurement factors that fire this tick: plain (for the NIS) and with
     // the robust kernel (for the graph).
     gtsam::NonlinearFactorGraph meas, meas_plain;
+    std::vector<PendingCs> pending_cs;
     std::vector<std::pair<Src, int>> meas_id;
     const bool aided = t >= opts.handover;
     // gnss mode: inside the on part of the cycle after the handover?
@@ -570,6 +592,16 @@ int main(int argc, char** argv) {
       } else if (opts.mode == Mode::DfCs && e.src == Src::DfEl) {
         meas.add(El(key, el_noise, z, d.t_rn, d.R_rn));
         meas_plain.add(El(key, el_base, z, d.t_rn, d.R_rn));
+      } else if (gate_cs && e.src == Src::Cs &&
+                 (opts.mode == Mode::Cs ||
+                  (opts.mode == Mode::DfCs && e.ch == 5))) {
+        // Alias and gate at the keyframe, after the prediction.
+        static const int anchor_of_link[6] = {0, 4, 3, 5, 2, 1};
+        pending_cs.push_back({z, opts.mode == Mode::DfCs
+                                     ? d.t_rn
+                                     : d.anchors[anchor_of_link[e.ch] - 1],
+                              e.ch});
+        continue;
       } else if (opts.mode == Mode::DfCs && e.src == Src::Cs && e.ch == 5) {
         meas.add(Rg(key, cs_noise, z, d.t_rn, d.R_rn));
         meas_plain.add(Rg(key, cs_base, z, d.t_rn, d.R_rn));
@@ -589,7 +621,8 @@ int main(int argc, char** argv) {
       meas_id.emplace_back(e.src, e.ch);
       n_used[static_cast<int>(e.src)]++;
     }
-    if (meas.empty() && t - t_last_key < opts.key_dt) continue;
+    if (meas.empty() && pending_cs.empty() && t - t_last_key < opts.key_dt)
+      continue;
 
     // --- New keyframe: IMU factor and predicted values ---
     ++k;
@@ -605,7 +638,7 @@ int main(int argc, char** argv) {
     values.insert(B(k), prev_bias);
     ts[X(k)] = ts[V(k)] = ts[B(k)] = t;
     try {
-      if (!meas_plain.empty()) {
+      if (!meas_plain.empty() || !pending_cs.empty()) {
         // Predicted pose and covariance (no measurement at k yet) -> NIS.
         smoother.update(graph, values, ts);
         const gtsam::Values est = smoother.calculateEstimate();
@@ -628,6 +661,33 @@ int main(int argc, char** argv) {
                         meas_id[m].second, ev, S, nis);
           nis_out << buf;
         }
+        // CS with nearest alias and NIS gate.
+        const gtsam::Point3 p_pred = est.at<gtsam::Pose3>(X(k)).translation();
+        for (const auto& c : pending_cs) {
+          const double r_pred = (p_pred - c.p).norm();
+          const double n_alias =
+              std::max(0.0, std::round((r_pred - c.z) / kAliasPeriod));
+          const double zk = c.z + n_alias * kAliasPeriod;
+          parnav::RangeFactor<gtsam::Pose3> f(X(k), cs_base, zk, c.p);
+          std::vector<gtsam::Matrix> H(1);
+          const double e = f.unwhitenedError(est, H)(0);
+          const double S = (H[0] * P * H[0].transpose())(0, 0) +
+                           opts.cs_sigma * opts.cs_sigma;
+          const bool ok =
+              e * e / S <= opts.cs_gate &&
+              (opts.cs_gate_chance <= 0.0 ||
+               2.0 * std::sqrt(opts.cs_gate * S) / kAliasPeriod <= opts.cs_gate_chance);
+          if (ok) {
+            meas.add(parnav::RangeFactor<gtsam::Pose3>(X(k), cs_noise, zk, c.p));
+            n_used[static_cast<int>(Src::Cs)]++;
+          } else {
+            ++n_cs_rejected;
+          }
+          char buf[256];
+          std::snprintf(buf, sizeof buf, "%.6f,%s,%d,%.6g,%.6g,%.6g\n", t,
+                        ok ? "cs" : "cs_rejected", c.ch, e, S, e * e / S);
+          nis_out << buf;
+        }
         smoother.update(meas);
       } else {
         graph.add(meas);
@@ -648,6 +708,8 @@ int main(int argc, char** argv) {
       printf("t=%.1f p=[%.1f %.1f %.1f]\n", t, prev_state.position().x(),
              prev_state.position().y(), prev_state.position().z());
   }
+  if (gate_cs) printf("CS gate %.2f: %zu accepted, %zu rejected\n", opts.cs_gate,
+                      n_used[static_cast<int>(Src::Cs)], n_cs_rejected);
   printf("Mode %s: %d keyframes. Used: gnss %zu, head %zu, df %zu, cs %zu, "
          "uwb %zu\n",
          tag.c_str(), k, n_used[0], n_used[1], n_used[2], n_used[4], n_used[5]);
