@@ -33,30 +33,36 @@ cmake --build "$REPO/_build" --target run_bledar_plus -j8
 # - CS and UWB: robust std of the residuals against RTK in the aided phase
 #   (tune_bledar_plus_sigmas.py). Flight 4: CS 1.27 m, UWB 0.24 m, with the
 #   median residual of each reflector / anchor subtracted as a constant
-#   offset (in-sample calibration against the same RTK). Flight 2: CS 23.3 m
-#   (its CS is not usable), no offsets.
+#   offset (in-sample calibration against the same RTK).
+# - Flight 2 CS: works only near the ground station (< ~50 m) and has no
+#   multi-range. It uses the raw Bayesian R5 ranges with the alias nearest to
+#   the prediction and a NIS gate of 6.63 (chi2(1), 99 %), sigma 3 m, and the
+#   ground offset 2.57 m (--cs-raw --cs-gate). This is fragile: sigma 2 m
+#   diverges, and wrong aliases pass the gate after the far legs.
 # - DF: 5 deg (run_bledar). The RTK residual std (flight 4: 2.91/1.30 deg,
 #   flight 2: 0.93/0.92 deg) makes DF+CS drift with Geman-McClure c = 1.
 CSO4=2.663,2.582,2.010,2.139,3.624   # CS R1..R5 [m]
 UWO4=1.465,1.253,1.576,1.534,1.241   # UWB anchors 1..5 [m]
 Z=0,0,0,0,0
 # flight mode start handover end az_deg el_deg cs uwb cs_offsets uwb_offsets
+# extra (options joined with +, - for none)
 CASES=(
-  "2 dfcs 1043 1193 1700 5 5 23.3 0.24 $Z $Z"
-  "4 dfcs 236 286 1e12 5 5 1.27 0.24 $CSO4 $UWO4"
-  "4 cs 236 286 1e12 5 5 1.27 0.24 $CSO4 $UWO4"
-  "4 uwb 236 286 1e12 5 5 1.27 0.24 $CSO4 $UWO4"
+  "2 dfcs 1043 1193 1700 5 5 3.0 0.24 0,0,0,0,2.57 $Z --cs-raw+--cs-gate+6.63"
+  "4 dfcs 236 286 1e12 5 5 1.27 0.24 $CSO4 $UWO4 -"
+  "4 cs 236 286 1e12 5 5 1.27 0.24 $CSO4 $UWO4 -"
+  "4 uwb 236 286 1e12 5 5 1.27 0.24 $CSO4 $UWO4 -"
 )
 PLOT=()
 for c in "${CASES[@]}"; do
-  read -r f mode t0 tho t1 saz sel scs suwb cso uwo <<<"$c"
+  read -r f mode t0 tho t1 saz sel scs suwb cso uwo extra <<<"$c"
+  EXTRA=(); [[ "$extra" = - ]] || read -r -a EXTRA <<<"${extra//+/ }"
   out="$ROOT/results/f$f"
   mkdir -p "$out"
   echo "=== Flight $f, $mode"
   "$BIN" --data-dir "$ROOT/data/f$f" --output-dir "$out" --mode "$mode" \
     --start "$t0" --handover "$tho" --end "$t1" --df-az-sigma "$saz" \
     --df-el-sigma "$sel" --cs-sigma "$scs" --uwb-sigma "$suwb" --cs-offsets "$cso" \
-    --uwb-offsets "$uwo" | tee "$out/log_$mode.txt" | tail -2
+    --uwb-offsets "$uwo" ${EXTRA[@]+"${EXTRA[@]}"} | tee "$out/log_$mode.txt" | tail -2
   PLOT+=("$f:$mode:$tho")
 done
 
