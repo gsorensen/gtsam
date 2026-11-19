@@ -1,0 +1,593 @@
+/**
+ * @file run_bledar_plus.cpp
+ * @brief Multirotor fixed-lag smoother for the 2026-11-03 data set (T9),
+ *        with stock GTSAM: Pose3/Vector3 states, ConstantBias,
+ *        PreintegratedCombinedMeasurements and CombinedImuFactor.
+ *
+ * Phases:
+ *   [start, handover)  GNSS position (GPSFactorArm, moving-base antenna lever
+ *                      arm) and dual-antenna heading.
+ *   [handover, end]    one aiding mode, no GNSS:
+ *                        dfcs : DF azimuth/elevation + CS range to R5 (the
+ *                               ground station)
+ *                        cs   : CS ranges to the five reflectors R1..R5
+ *                        uwb  : UWB ranges to the five anchors
+ * The aiding factors have a Geman-McClure kernel with the GTSAM default
+ * constant (c = 1).
+ *
+ * NIS: for each aiding measurement after the handover, the program first
+ * adds the IMU factor, then takes the predicted pose and its marginal
+ * covariance P, and only then adds the measurement factors:
+ *   NIS = e^2 / (H P H^T + sigma^2)   (e and H without the robust kernel).
+ *
+ * Input: the CSV files of export_t9_estimation.m in --data-dir.
+ * Output in --output-dir: est_<mode>.csv (state, 1-sigma, bias at each
+ * keyframe) and nis_<mode>.csv.
+ */
+
+#include <gtsam/geometry/Pose3.h>
+#include <gtsam/geometry/Rot3.h>
+#include <gtsam/inference/Symbol.h>
+#include <gtsam/linear/NoiseModel.h>
+#include <gtsam/navigation/CombinedImuFactor.h>
+#include <gtsam/navigation/GPSFactor.h>
+#include <gtsam/navigation/ImuBias.h>
+#include <gtsam/navigation/NavState.h>
+#include <gtsam/nonlinear/ISAM2.h>
+#include <gtsam/nonlinear/IncrementalFixedLagSmoother.h>
+#include <gtsam/nonlinear/NonlinearFactorGraph.h>
+#include <gtsam/nonlinear/Values.h>
+
+#include <Eigen/Core>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "AzimuthFactor.hpp"
+#include "CovarianceFrames.hpp"
+#include "ElevationFactor.hpp"
+#include "RangeFactor.hpp"
+
+using gtsam::symbol_shorthand::B;
+using gtsam::symbol_shorthand::V;
+using gtsam::symbol_shorthand::X;
+
+static inline double deg2rad(double d) { return d * M_PI / 180.0; }
+static inline double wrap_pi(double a) { return std::atan2(std::sin(a), std::cos(a)); }
+
+// ============================================================================
+// Options
+// ============================================================================
+
+enum class Mode { DfCs, Cs, Uwb };
+
+struct Options {
+  std::string data_dir, output_dir;
+  Mode mode = Mode::DfCs;
+  double start = -1.0, handover = -1.0, end = 1e12;  // [s] TOV; < 0: required
+  double lag = 5.0;                                   // smoother lag [s]
+  double key_dt = 0.1;  // IMU-only keyframe when no measurement for this [s]
+  // Datasheet white-noise inflation (in-flight vibration), as run_bledar.
+  double acc_noise_scaling = 33.0, gyro_noise_scaling = 100.0;
+  // Measurement sigmas.
+  double gnss_sigma_h = 0.5, gnss_sigma_v = 1.0;  // [m]
+  double head_sigma_deg = 1.0;
+  double df_sigma_deg = 5.0, cs_sigma = 3.5, uwb_sigma = 1.5;  // as run_bledar
+  // Site for the WGS84 normal gravity: UWB anchor 1 (ground station).
+  double latitude_deg = 63.3970192, ellipsoid_height = 139.928;
+};
+
+static void print_usage(const char* prog) {
+  std::cerr
+      << "Usage: " << prog << " --data-dir <dir> --output-dir <dir>\n"
+      << "         --mode {dfcs|cs|uwb} --start <s> --handover <s> [--end <s>]\n"
+      << "  --lag <s>                 smoother lag (default 5)\n"
+      << "  --key-dt <s>              IMU-only keyframe interval (default 0.1)\n"
+      << "  --acc-noise-scaling <s>   (default 33)\n"
+      << "  --gyro-noise-scaling <s>  (default 100)\n"
+      << "  --df-sigma <deg>          DF az/el sigma (default 5)\n"
+      << "  --cs-sigma <m>            CS range sigma (default 3.5)\n"
+      << "  --uwb-sigma <m>           UWB range sigma (default 1.5)\n";
+}
+
+static bool parse_args(int argc, char** argv, Options& o) {
+  for (int i = 1; i < argc; ++i) {
+    const std::string a = argv[i];
+    auto val = [&]() -> std::string {
+      if (i + 1 >= argc) {
+        std::cerr << a << " requires a value\n";
+        std::exit(1);
+      }
+      return argv[++i];
+    };
+    if (a == "-h" || a == "--help") { print_usage(argv[0]); std::exit(0); }
+    else if (a == "--data-dir") o.data_dir = val();
+    else if (a == "--output-dir") o.output_dir = val();
+    else if (a == "--mode") {
+      const std::string m = val();
+      if (m == "dfcs") o.mode = Mode::DfCs;
+      else if (m == "cs") o.mode = Mode::Cs;
+      else if (m == "uwb") o.mode = Mode::Uwb;
+      else { std::cerr << "Unknown --mode " << m << "\n"; return false; }
+    }
+    else if (a == "--start") o.start = std::stod(val());
+    else if (a == "--handover") o.handover = std::stod(val());
+    else if (a == "--end") o.end = std::stod(val());
+    else if (a == "--lag") o.lag = std::stod(val());
+    else if (a == "--key-dt") o.key_dt = std::stod(val());
+    else if (a == "--acc-noise-scaling") o.acc_noise_scaling = std::stod(val());
+    else if (a == "--gyro-noise-scaling") o.gyro_noise_scaling = std::stod(val());
+    else if (a == "--df-sigma") o.df_sigma_deg = std::stod(val());
+    else if (a == "--cs-sigma") o.cs_sigma = std::stod(val());
+    else if (a == "--uwb-sigma") o.uwb_sigma = std::stod(val());
+    else { std::cerr << "Unknown option " << a << "\n"; return false; }
+  }
+  if (o.data_dir.empty() || o.output_dir.empty() || o.start < 0 ||
+      o.handover < o.start) {
+    print_usage(argv[0]);
+    return false;
+  }
+  if (o.output_dir.back() != '/') o.output_dir += '/';
+  return true;
+}
+
+// WGS84 normal gravity (Somigliana + second-order height term), as run_bledar.
+static double normal_gravity_wgs84(double lat, double h) {
+  const double a = 6378137.0, f = 1.0 / 298.257223563;
+  const double ge = 9.7803253359, k = 0.00193185265241;
+  const double e2 = 0.00669437999013, m = 0.00344978650684;
+  const double s2 = std::sin(lat) * std::sin(lat);
+  const double g0 = ge * (1.0 + k * s2) / std::sqrt(1.0 - e2 * s2);
+  return g0 * (1.0 - 2.0 / a * (1.0 + f + m - 2.0 * f * s2) * h +
+               3.0 * h * h / (a * a));
+}
+
+// ============================================================================
+// Data
+// ============================================================================
+
+// CSV with a header line, all values numeric.
+static std::vector<std::vector<double>> read_csv(const std::string& path) {
+  std::vector<std::vector<double>> rows;
+  std::ifstream f(path);
+  if (!f) {
+    std::cerr << "Could not open " << path << "\n";
+    std::exit(1);
+  }
+  std::string line;
+  std::getline(f, line);
+  while (std::getline(f, line)) {
+    if (line.empty()) continue;
+    std::vector<double> r;
+    const char* p = line.c_str();
+    char* e = nullptr;
+    while (*p) {
+      r.push_back(std::strtod(p, &e));
+      p = (*e == ',') ? e + 1 : e;
+      if (e && *e == '\0') break;
+    }
+    rows.push_back(std::move(r));
+  }
+  return rows;
+}
+
+enum class Src { Gnss, Head, DfAz, DfEl, Cs, Uwb };
+
+struct Event {
+  double t;
+  Src src;
+  int ch;               // CS link (1..5) or UWB anchor (1..5); 0 otherwise
+  Eigen::Vector3d z;    // GNSS: NED; else z(0) = value
+};
+
+struct Data {
+  std::vector<double> t;
+  std::vector<Eigen::Vector3d> f, w;
+  std::vector<Event> ev;  // sorted by time
+  std::vector<gtsam::Point3> anchors;  // UWB anchor a at [a-1]
+  gtsam::Point3 t_rn;                  // DF array / R5 position (NED)
+  Eigen::Matrix3d R_rn;                // NED <- radio
+};
+
+static Data load_data(const std::string& dir) {
+  Data d;
+  auto path = [&](const char* f) { return dir + "/" + f; };
+  for (const auto& r : read_csv(path("imu.csv"))) {
+    d.t.push_back(r[0]);
+    d.f.emplace_back(r[1], r[2], r[3]);
+    d.w.emplace_back(r[4], r[5], r[6]);
+  }
+  for (const auto& r : read_csv(path("gnss.csv")))
+    if (r[4] == 2.0)  // carrier fixed only
+      d.ev.push_back({r[0], Src::Gnss, 0, Eigen::Vector3d(r[1], r[2], r[3])});
+  for (const auto& r : read_csv(path("head.csv")))
+    d.ev.push_back({r[0], Src::Head, 0, Eigen::Vector3d(deg2rad(r[1]), 0, 0)});
+  for (const auto& r : read_csv(path("df.csv"))) {
+    d.ev.push_back({r[0], Src::DfAz, 0, Eigen::Vector3d(r[1], 0, 0)});
+    d.ev.push_back({r[0], Src::DfEl, 0, Eigen::Vector3d(r[2], 0, 0)});
+  }
+  for (const auto& r : read_csv(path("cs.csv")))
+    d.ev.push_back({r[0], Src::Cs, static_cast<int>(r[1]),
+                    Eigen::Vector3d(r[2], 0, 0)});
+  for (const auto& r : read_csv(path("uwb.csv")))
+    d.ev.push_back({r[0], Src::Uwb, static_cast<int>(r[1]),
+                    Eigen::Vector3d(r[2], 0, 0)});
+  std::stable_sort(d.ev.begin(), d.ev.end(),
+                   [](const Event& a, const Event& b) { return a.t < b.t; });
+  for (const auto& r : read_csv(path("anchors.csv")))
+    d.anchors.emplace_back(r[1], r[2], r[3]);
+  const auto radio = read_csv(path("radio.csv")).at(0);
+  d.t_rn = gtsam::Point3(radio[0], radio[1], radio[2]);
+  d.R_rn << radio[3], radio[4], radio[5], radio[6], radio[7], radio[8],
+      radio[9], radio[10], radio[11];
+  printf("Loaded %zu IMU samples (%.2f..%.2f s), %zu aiding events\n",
+         d.t.size(), d.t.front(), d.t.back(), d.ev.size());
+  return d;
+}
+
+// ============================================================================
+// Dual-antenna heading factor: z = yaw of R_nb * b (b = baseline in body).
+// ============================================================================
+
+class HeadingFactor : public gtsam::NoiseModelFactorN<gtsam::Pose3> {
+  Eigen::Vector3d b_;
+  double z_;
+
+ public:
+  HeadingFactor(gtsam::Key k, double z, const Eigen::Vector3d& b,
+                const gtsam::SharedNoiseModel& model)
+      : gtsam::NoiseModelFactorN<gtsam::Pose3>(model, k), b_(b), z_(z) {}
+
+  gtsam::Vector evaluateError(const gtsam::Pose3& x,
+                              gtsam::OptionalMatrixType H) const override {
+    const Eigen::Matrix3d R = x.rotation().matrix();
+    const Eigen::Vector3d v = R * b_;
+    if (H) {
+      const double n2 = v.x() * v.x() + v.y() * v.y();
+      const Eigen::RowVector3d dyaw_dv(-v.y() / n2, v.x() / n2, 0.0);
+      H->setZero(1, 6);
+      H->block<1, 3>(0, 0) = dyaw_dv * (-R * gtsam::skewSymmetric(b_));
+    }
+    return gtsam::Vector1(wrap_pi(std::atan2(v.y(), v.x()) - z_));
+  }
+};
+
+// ============================================================================
+// Static calibration (as run_bledar): motors-off window from the start of the
+// IMU log until 5 s before the first 1 s block with gyro std > 5x the median
+// of the first 30 blocks. The gyro mean and the accel part along gravity are
+// subtracted from all samples. Returns roll and pitch from levelling.
+// ============================================================================
+
+static void static_calibrate(Data& d, double g, double& roll, double& pitch,
+                             double& t1) {
+  const size_t N = d.t.size();
+  std::vector<double> sd, tb;
+  for (size_t i = 0; i < N;) {
+    Eigen::Vector3d s = Eigen::Vector3d::Zero(), s2 = Eigen::Vector3d::Zero();
+    size_t j = i;
+    for (; j < N && d.t[j] < d.t[i] + 1.0; ++j) {
+      s += d.w[j];
+      s2 += d.w[j].cwiseAbs2();
+    }
+    const double n = static_cast<double>(j - i);
+    sd.push_back(std::sqrt((s2 / n - (s / n).cwiseAbs2()).sum()));
+    tb.push_back(d.t[i]);
+    i = j;
+  }
+  std::vector<double> head(sd.begin(), sd.begin() + 30);
+  std::nth_element(head.begin(), head.begin() + 15, head.end());
+  size_t k = 0;
+  while (k < sd.size() && sd[k] <= 5.0 * head[15]) ++k;
+  const double t0 = d.t.front();
+  t1 = (k < sd.size() ? tb[k] : d.t.back()) - 5.0;
+  Eigen::Vector3d fs = Eigen::Vector3d::Zero(), ws = Eigen::Vector3d::Zero();
+  size_t n = 0;
+  for (size_t i = 0; i < N && d.t[i] <= t1; ++i) {
+    fs += d.f[i];
+    ws += d.w[i];
+    ++n;
+  }
+  fs /= static_cast<double>(n);
+  ws /= static_cast<double>(n);
+  roll = std::atan2(-fs(1), -fs(2));
+  pitch = std::atan2(fs(0), std::hypot(fs(1), fs(2)));
+  const Eigen::Vector3d b_a = (fs.norm() - g) * fs.normalized();
+  for (size_t i = 0; i < N; ++i) {
+    d.f[i] -= b_a;
+    d.w[i] -= ws;
+  }
+  const double r2dh = 180.0 / M_PI * 3600.0, mg = 9.80665e-3;
+  printf("Static calib: window %.1f..%.1f s (motor start ~%.1f s)\n", t0, t1,
+         t1 + 5.0);
+  printf("  gyro bias [deg/h] = [%.2f %.2f %.2f]\n", ws(0) * r2dh,
+         ws(1) * r2dh, ws(2) * r2dh);
+  printf("  accel bias [mg]   = [%.3f %.3f %.3f] (along gravity only)\n",
+         b_a(0) / mg, b_a(1) / mg, b_a(2) / mg);
+  printf("  levelling roll %.2f pitch %.2f deg\n", roll * 180 / M_PI,
+         pitch * 180 / M_PI);
+}
+
+// ============================================================================
+// Main
+// ============================================================================
+
+int main(int argc, char** argv) {
+  Options opts;
+  if (!parse_args(argc, argv, opts)) return 1;
+  const char* mode_tag[] = {"dfcs", "cs", "uwb"};
+  const std::string tag = mode_tag[static_cast<int>(opts.mode)];
+
+  Data d = load_data(opts.data_dir);
+  const double g = normal_gravity_wgs84(deg2rad(opts.latitude_deg),
+                                        opts.ellipsoid_height);
+
+  // --- Geometry (body frame of the IMU, old R_bs = diag(-1, 1, -1)) ---
+  // Antenna positions [m]: rear = moving base (position), front = rover.
+  const Eigen::Vector3d l_rear(-0.310, 0.156, -0.300);
+  const Eigen::Vector3d l_front(0.153, -0.019, -0.302);
+  const Eigen::Vector3d baseline_b = l_front - l_rear;
+
+  double roll0, pitch0, t_static_end;
+  static_calibrate(d, g, roll0, pitch0, t_static_end);
+  if (opts.start > t_static_end)
+    printf("Note: start %.1f s is after the static window (%.1f s)\n",
+           opts.start, t_static_end);
+
+  // Initial yaw: mean dual-antenna heading over [start - 10, start], minus
+  // the baseline yaw in the body frame.
+  double sx = 0, sy = 0;
+  for (const auto& e : d.ev)
+    if (e.src == Src::Head && e.t >= opts.start - 10.0 && e.t <= opts.start) {
+      sx += std::cos(e.z(0));
+      sy += std::sin(e.z(0));
+    }
+  const double yaw0 =
+      wrap_pi(std::atan2(sy, sx) - std::atan2(baseline_b.y(), baseline_b.x()));
+  const gtsam::Rot3 R0 = gtsam::Rot3::Ypr(yaw0, pitch0, roll0);
+  // Initial position: nearest fixed GNSS sample, moved to the IMU.
+  Eigen::Vector3d p_gnss0 = Eigen::Vector3d::Zero();
+  double best = 1e9;
+  for (const auto& e : d.ev)
+    if (e.src == Src::Gnss && std::abs(e.t - opts.start) < best) {
+      best = std::abs(e.t - opts.start);
+      p_gnss0 = e.z;
+    }
+  const gtsam::Point3 p0 = p_gnss0 - R0.matrix() * l_rear;
+  printf("Initial: yaw %.2f deg, p [%.2f %.2f %.2f] (GNSS %.2f s away)\n",
+         yaw0 * 180 / M_PI, p0.x(), p0.y(), p0.z(), best);
+
+  // --- IMU parameters (STIM300, as run_bledar) ---
+  const double vrw = 0.07, arw = 0.15;  // [m/s/sqrt(h)], [deg/sqrt(h)]
+  const double sig_v = opts.acc_noise_scaling * vrw / 60.0;
+  const double sig_w = opts.gyro_noise_scaling * deg2rad(arw / 60.0);
+  // Bias random walk: Wiener PSD equal to a GM (tau = 3600 s, datasheet
+  // bias instability) at 1 s, as run_bledar --bias cb.
+  const double mg = 9.80665e-3, tau = 3600.0;
+  const double B_g = 0.325 / 0.664, B_a = 0.04 / 0.664;  // [deg/h], [mg]
+  const double s2_bg =
+      2 * B_g * B_g * std::log(2.0) / M_PI * std::pow(deg2rad(1.0 / 3600), 2);
+  const double s2_ba = 2 * B_a * B_a * std::log(2.0) / M_PI * mg * mg;
+  auto p = gtsam::PreintegrationCombinedParams::MakeSharedD(g);
+  p->accelerometerCovariance = gtsam::I_3x3 * sig_v * sig_v;
+  p->gyroscopeCovariance = gtsam::I_3x3 * sig_w * sig_w;
+  p->integrationCovariance = gtsam::I_3x3 * 1e-8;
+  p->biasAccCovariance = gtsam::I_3x3 * s2_ba * (1 - std::exp(-2.0 / tau));
+  p->biasOmegaCovariance = gtsam::I_3x3 * s2_bg * (1 - std::exp(-2.0 / tau));
+
+  // --- Noise models ---
+  auto gnss_noise = gtsam::noiseModel::Diagonal::Sigmas(gtsam::Vector3(
+      opts.gnss_sigma_h, opts.gnss_sigma_h, opts.gnss_sigma_v));
+  auto head_noise =
+      gtsam::noiseModel::Isotropic::Sigma(1, deg2rad(opts.head_sigma_deg));
+  auto df_base = gtsam::noiseModel::Isotropic::Sigma(1, deg2rad(opts.df_sigma_deg));
+  auto cs_base = gtsam::noiseModel::Isotropic::Sigma(1, opts.cs_sigma);
+  auto uwb_base = gtsam::noiseModel::Isotropic::Sigma(1, opts.uwb_sigma);
+  auto robust = [](const gtsam::SharedNoiseModel& m) -> gtsam::SharedNoiseModel {
+    return gtsam::noiseModel::Robust::Create(
+        gtsam::noiseModel::mEstimator::GemanMcClure::Create(1.0), m);
+  };
+  auto df_noise = robust(df_base), cs_noise = robust(cs_base),
+       uwb_noise = robust(uwb_base);
+
+  // --- Priors ---
+  auto pose_prior = gtsam::noiseModel::Diagonal::Sigmas(
+      (gtsam::Vector(6) << deg2rad(2), deg2rad(2), deg2rad(5), 0.5, 0.5, 1.0)
+          .finished());
+  auto vel_prior = gtsam::noiseModel::Isotropic::Sigma(3, 0.1);
+  // Bias prior after the static calibration (run_bledar defaults): gyro
+  // 4 deg/h, accel x/y 50 mg, accel z 0.01 m/s^2.
+  auto bias_prior = gtsam::noiseModel::Diagonal::Sigmas(
+      (gtsam::Vector(6) << 50 * mg, 50 * mg, 0.01, deg2rad(4.0 / 3600),
+       deg2rad(4.0 / 3600), deg2rad(4.0 / 3600))
+          .finished());
+
+  // --- Smoother ---
+  gtsam::ISAM2Params isam_params;
+  isam_params.relinearizeThreshold = 0.001;
+  isam_params.findUnusedFactorSlots = true;
+  // GTSAM 4.3.0 CHOLESKY throws Indeterminate on the combined IMU + bias
+  // system; QR is robust (as run_bledar).
+  isam_params.factorization = gtsam::ISAM2Params::QR;
+  gtsam::IncrementalFixedLagSmoother smoother(opts.lag, isam_params);
+
+  size_t i0 = 0;
+  while (i0 + 1 < d.t.size() && d.t[i0] < opts.start) ++i0;
+  const gtsam::Pose3 pose0(R0, p0);
+  const gtsam::imuBias::ConstantBias bias0;
+  {
+    gtsam::NonlinearFactorGraph graph;
+    gtsam::Values values;
+    gtsam::FixedLagSmoother::KeyTimestampMap ts;
+    graph.addPrior(X(0), pose0, pose_prior);
+    graph.addPrior(V(0), gtsam::Vector3::Zero().eval(), vel_prior);
+    graph.addPrior(B(0), bias0, bias_prior);
+    values.insert(X(0), pose0);
+    values.insert(V(0), gtsam::Vector3::Zero().eval());
+    values.insert(B(0), bias0);
+    ts[X(0)] = ts[V(0)] = ts[B(0)] = d.t[i0];
+    smoother.update(graph, values, ts);
+  }
+
+  // --- Output files ---
+  std::ofstream out(opts.output_dir + "est_" + tag + ".csv");
+  std::ofstream nis_out(opts.output_dir + "nis_" + tag + ".csv");
+  if (!out || !nis_out) {
+    std::cerr << "Could not open output files in " << opts.output_dir << "\n";
+    return 1;
+  }
+  out << "time,pn,pe,pd,vn,ve,vd,roll,pitch,yaw,"
+         "s_pn,s_pe,s_pd,s_vn,s_ve,s_vd,s_roll,s_pitch,s_yaw,"
+         "ba_x,ba_y,ba_z,bg_x,bg_y,bg_z,aided\n";
+  nis_out << "time,source,channel,innovation,S,nis\n";
+  const char* src_name[] = {"gnss", "head", "df_az", "df_el", "cs", "uwb"};
+  auto write_row = [&](double t, const gtsam::NavState& s,
+                       const gtsam::imuBias::ConstantBias& b,
+                       const gtsam::Matrix& Cx, const gtsam::Matrix& Cv,
+                       bool aided) {
+    const gtsam::Rot3 R = s.attitude();
+    const Eigen::Vector3d sp = parnav::sigmaNed(R, Cx.block<3, 3>(3, 3));
+    const Eigen::Vector3d sa = parnav::sigmaEuler(R, Cx.block<3, 3>(0, 0));
+    const Eigen::Vector3d sv = Cv.diagonal().cwiseSqrt();
+    const Eigen::Vector3d pp = s.position(), vv = s.velocity();
+    char buf[1024];
+    std::snprintf(buf, sizeof buf,
+                  "%.6f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.6f,%.6f,%.6f,"
+                  "%.4g,%.4g,%.4g,%.4g,%.4g,%.4g,%.4g,%.4g,%.4g,"
+                  "%.4g,%.4g,%.4g,%.4g,%.4g,%.4g,%d\n",
+                  t, pp.x(), pp.y(), pp.z(), vv.x(), vv.y(), vv.z(), R.roll(),
+                  R.pitch(), R.yaw(), sp(0), sp(1), sp(2), sv(0), sv(1), sv(2),
+                  sa(0), sa(1), sa(2), b.accelerometer()(0),
+                  b.accelerometer()(1), b.accelerometer()(2), b.gyroscope()(0),
+                  b.gyroscope()(1), b.gyroscope()(2), aided ? 1 : 0);
+    out << buf;
+  };
+
+  // --- Loop ---
+  gtsam::PreintegratedCombinedMeasurements pim(p, bias0);
+  gtsam::NavState prev_state(pose0, gtsam::Vector3::Zero());
+  gtsam::imuBias::ConstantBias prev_bias = bias0;
+  size_t ie = 0;
+  while (ie < d.ev.size() && d.ev[ie].t <= d.t[i0]) ++ie;
+  int k = 0;
+  double t_last_key = d.t[i0];
+  size_t n_used[6] = {0, 0, 0, 0, 0, 0};
+
+  for (size_t idx = i0 + 1; idx < d.t.size() && d.t[idx] <= opts.end; ++idx) {
+    const double t = d.t[idx];
+    pim.integrateMeasurement(d.f[idx], d.w[idx], t - d.t[idx - 1]);
+
+    // Measurement factors that fire this tick: plain (for the NIS) and with
+    // the robust kernel (for the graph).
+    gtsam::NonlinearFactorGraph meas, meas_plain;
+    std::vector<std::pair<Src, int>> meas_id;
+    const bool aided = t >= opts.handover;
+    for (; ie < d.ev.size() && d.ev[ie].t <= t; ++ie) {
+      const Event& e = d.ev[ie];
+      const double z = e.z(0);
+      const gtsam::Key key = X(k + 1);
+      if (!aided) {
+        if (e.src == Src::Gnss)
+          meas.add(gtsam::GPSFactorArm(key, e.z, l_rear, gnss_noise));
+        else if (e.src == Src::Head)
+          meas.add(HeadingFactor(key, z, baseline_b, head_noise));
+        else continue;
+        n_used[static_cast<int>(e.src)]++;
+        continue;
+      }
+      using Az = parnav::AzimuthFactor<gtsam::Pose3>;
+      using El = parnav::ElevationFactor<gtsam::Pose3>;
+      using Rg = parnav::RangeFactor<gtsam::Pose3>;
+      if (opts.mode == Mode::DfCs && e.src == Src::DfAz) {
+        meas.add(Az(key, df_noise, z, d.t_rn, d.R_rn));
+        meas_plain.add(Az(key, df_base, z, d.t_rn, d.R_rn));
+      } else if (opts.mode == Mode::DfCs && e.src == Src::DfEl) {
+        meas.add(El(key, df_noise, z, d.t_rn, d.R_rn));
+        meas_plain.add(El(key, df_base, z, d.t_rn, d.R_rn));
+      } else if (opts.mode == Mode::DfCs && e.src == Src::Cs && e.ch == 5) {
+        meas.add(Rg(key, cs_noise, z, d.t_rn, d.R_rn));
+        meas_plain.add(Rg(key, cs_base, z, d.t_rn, d.R_rn));
+      } else if (opts.mode == Mode::Cs && e.src == Src::Cs) {
+        // Reflector Rl is at UWB anchor a with cs_link_for_anchor = [5 4 2 1 3].
+        static const int anchor_of_link[6] = {0, 4, 3, 5, 2, 1};
+        const gtsam::Point3& pl = d.anchors[anchor_of_link[e.ch] - 1];
+        meas.add(Rg(key, cs_noise, z, pl));
+        meas_plain.add(Rg(key, cs_base, z, pl));
+      } else if (opts.mode == Mode::Uwb && e.src == Src::Uwb) {
+        const gtsam::Point3& pa = d.anchors[e.ch - 1];
+        meas.add(Rg(key, uwb_noise, z, pa));
+        meas_plain.add(Rg(key, uwb_base, z, pa));
+      } else {
+        continue;
+      }
+      meas_id.emplace_back(e.src, e.ch);
+      n_used[static_cast<int>(e.src)]++;
+    }
+    if (meas.empty() && t - t_last_key < opts.key_dt) continue;
+
+    // --- New keyframe: IMU factor and predicted values ---
+    ++k;
+    t_last_key = t;
+    gtsam::NonlinearFactorGraph graph;
+    gtsam::Values values;
+    gtsam::FixedLagSmoother::KeyTimestampMap ts;
+    graph.add(gtsam::CombinedImuFactor(X(k - 1), V(k - 1), X(k), V(k), B(k - 1),
+                                       B(k), pim));
+    const gtsam::NavState pred = pim.predict(prev_state, prev_bias);
+    values.insert(X(k), pred.pose());
+    values.insert(V(k), pred.v());
+    values.insert(B(k), prev_bias);
+    ts[X(k)] = ts[V(k)] = ts[B(k)] = t;
+    try {
+      if (!meas_plain.empty()) {
+        // Predicted pose and covariance (no measurement at k yet) -> NIS.
+        smoother.update(graph, values, ts);
+        const gtsam::Values est = smoother.calculateEstimate();
+        const gtsam::Matrix P = smoother.marginalCovariance(X(k));
+        for (size_t m = 0; m < meas_plain.size(); ++m) {
+          auto f = std::dynamic_pointer_cast<gtsam::NoiseModelFactor>(
+              meas_plain[m]);
+          std::vector<gtsam::Matrix> H(1);
+          const gtsam::Vector e = f->unwhitenedError(est, H);
+          const double sig = f->noiseModel()->sigmas()(0);
+          const double S = (H[0] * P * H[0].transpose())(0, 0) + sig * sig;
+          char buf[256];
+          std::snprintf(buf, sizeof buf, "%.6f,%s,%d,%.6g,%.6g,%.6g\n", t,
+                        src_name[static_cast<int>(meas_id[m].first)],
+                        meas_id[m].second, e(0), S, e(0) * e(0) / S);
+          nis_out << buf;
+        }
+        smoother.update(meas);
+      } else {
+        graph.add(meas);
+        smoother.update(graph, values, ts);
+      }
+      const gtsam::Values result = smoother.calculateEstimate();
+      prev_state = gtsam::NavState(result.at<gtsam::Pose3>(X(k)),
+                                   result.at<gtsam::Vector3>(V(k)));
+      prev_bias = result.at<gtsam::imuBias::ConstantBias>(B(k));
+      write_row(t, prev_state, prev_bias, smoother.marginalCovariance(X(k)),
+                smoother.marginalCovariance(V(k)), aided);
+    } catch (const std::exception& ex) {
+      std::fprintf(stderr, "Exception at t=%.2f: %s\n", t, ex.what());
+      return 2;
+    }
+    pim.resetIntegrationAndSetBias(prev_bias);
+    if (k % 2000 == 0)
+      printf("t=%.1f p=[%.1f %.1f %.1f]\n", t, prev_state.position().x(),
+             prev_state.position().y(), prev_state.position().z());
+  }
+  printf("Mode %s: %d keyframes. Used: gnss %zu, head %zu, df %zu, cs %zu, "
+         "uwb %zu\n",
+         tag.c_str(), k, n_used[0], n_used[1], n_used[2], n_used[4], n_used[5]);
+  printf("Wrote %sest_%s.csv and %snis_%s.csv\n", opts.output_dir.c_str(),
+         tag.c_str(), opts.output_dir.c_str(), tag.c_str());
+  return 0;
+}
