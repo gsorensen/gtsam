@@ -120,6 +120,11 @@ struct Options {
   // from the IMU frame: with GNSS position only (--no-heading), the yaw
   // settles 3.2 deg (flight 4) and 3.4 deg (flight 2) below the RTK heading.
   double heading_offset_deg = 0.0;
+  // --range-tiers r1,r2,k1,k2,k3: DF azimuth/elevation and CS sigmas are
+  // multiplied by k1 (range < r1), k2 (r1..r2) or k3 (>= r2). Range: from
+  // the last estimate to the ground station (DF, CS R5 in dfcs) or to the
+  // reflector (gated CS: from the prediction). Default: off (all 1).
+  double tier_r1 = 1e300, tier_r2 = 1e300, tier_k[3] = {1.0, 1.0, 1.0};
   double cs_gate = 0.0, cs_gate_chance = 0.0;
   // Constant range offsets [m], subtracted from the measured ranges: CS by
   // reflector R1..R5, UWB by anchor 1..5 (calibration against RTK).
@@ -146,6 +151,7 @@ static void print_usage(const char* prog) {
       << "  --baro-sigma <m>          barometer height sigma (default 1)\n"
       << "  --no-heading              no dual-antenna heading factor\n"
       << "  --heading-offset <deg>    subtracted from the heading (default 0)\n"
+      << "  --range-tiers <r1,r2,k1,k2,k3>  DF/CS sigma x k by range tier\n"
       << "  --gm-c <c>                Geman-McClure constant (default 1)\n"
       << "  --cs-raw                  CS from cs_raw.csv (no ambiguity resolution)\n"
       << "  --cs-resolved             with --cs-raw: keep the resolver alias where\n"
@@ -194,6 +200,14 @@ static bool parse_args(int argc, char** argv, Options& o) {
     else if (a == "--cs-raw") o.cs_raw = true;
     else if (a == "--no-heading") o.no_heading = true;
     else if (a == "--heading-offset") o.heading_offset_deg = std::stod(val());
+    else if (a == "--range-tiers") {
+      std::stringstream ss(val());
+      std::string tok;
+      double v[5] = {1e300, 1e300, 1, 1, 1};
+      for (int j = 0; j < 5 && std::getline(ss, tok, ','); ++j) v[j] = std::stod(tok);
+      o.tier_r1 = v[0]; o.tier_r2 = v[1];
+      o.tier_k[0] = v[2]; o.tier_k[1] = v[3]; o.tier_k[2] = v[4];
+    }
     else if (a == "--cs-resolved") o.cs_resolved = true;
     else if (a == "--cs-gate") o.cs_gate = std::stod(val());
     else if (a == "--cs-gate-chance") o.cs_gate_chance = std::stod(val());
@@ -494,10 +508,6 @@ int main(int argc, char** argv) {
       opts.gnss_sigma_h, opts.gnss_sigma_h, opts.gnss_sigma_v));
   auto head_noise =
       gtsam::noiseModel::Isotropic::Sigma(1, deg2rad(opts.head_sigma_deg));
-  auto az_base =
-      gtsam::noiseModel::Isotropic::Sigma(1, deg2rad(opts.df_az_sigma_deg));
-  auto el_base =
-      gtsam::noiseModel::Isotropic::Sigma(1, deg2rad(opts.df_el_sigma_deg));
   auto cs_base = gtsam::noiseModel::Isotropic::Sigma(1, opts.cs_sigma);
   auto uwb_base = gtsam::noiseModel::Isotropic::Sigma(1, opts.uwb_sigma);
   auto baro_base = gtsam::noiseModel::Isotropic::Sigma(1, opts.baro_sigma);
@@ -505,9 +515,16 @@ int main(int argc, char** argv) {
     return gtsam::noiseModel::Robust::Create(
         gtsam::noiseModel::mEstimator::GemanMcClure::Create(opts.gm_c), m);
   };
-  auto az_noise = robust(az_base), el_noise = robust(el_base),
-       cs_noise = robust(cs_base),
+  auto cs_noise = robust(cs_base),
        uwb_noise = robust(uwb_base), baro_noise = robust(baro_base);
+  // Range tier scale of the DF and CS sigmas (--range-tiers).
+  auto tier = [&](double r) {
+    return r < opts.tier_r1 ? opts.tier_k[0]
+                            : (r < opts.tier_r2 ? opts.tier_k[1] : opts.tier_k[2]);
+  };
+  auto sigma1 = [](double s) -> gtsam::SharedNoiseModel {
+    return gtsam::noiseModel::Isotropic::Sigma(1, s);
+  };
 
   // --- Barometer pressure bias (dfbaro): known-point bias against the IMU
   // height from GNSS (antenna height + l_rear.z, near level) in the last
@@ -669,12 +686,15 @@ int main(int argc, char** argv) {
       using El = parnav::ElevationFactor<gtsam::Pose3>;
       using Rg = parnav::RangeFactor<gtsam::Pose3>;
       const bool df_mode = opts.mode == Mode::DfCs || opts.mode == Mode::DfBaro;
+      const double k_gs = tier((prev_state.position() - d.t_rn).norm());
       if (df_mode && e.src == Src::DfAz) {
-        meas.add(Az(key, az_noise, z, d.t_rn, d.R_rn));
-        meas_plain.add(Az(key, az_base, z, d.t_rn, d.R_rn));
+        const auto nb = sigma1(deg2rad(opts.df_az_sigma_deg) * k_gs);
+        meas.add(Az(key, robust(nb), z, d.t_rn, d.R_rn));
+        meas_plain.add(Az(key, nb, z, d.t_rn, d.R_rn));
       } else if (df_mode && e.src == Src::DfEl) {
-        meas.add(El(key, el_noise, z, d.t_rn, d.R_rn));
-        meas_plain.add(El(key, el_base, z, d.t_rn, d.R_rn));
+        const auto nb = sigma1(deg2rad(opts.df_el_sigma_deg) * k_gs);
+        meas.add(El(key, robust(nb), z, d.t_rn, d.R_rn));
+        meas_plain.add(El(key, nb, z, d.t_rn, d.R_rn));
       } else if (gate_cs && e.src == Src::Cs &&
                  (opts.mode == Mode::Cs ||
                   (opts.mode == Mode::DfCs && e.ch == 5))) {
@@ -686,8 +706,9 @@ int main(int argc, char** argv) {
                               e.ch, e.z(1) > 0.5});
         continue;
       } else if (opts.mode == Mode::DfCs && e.src == Src::Cs && e.ch == 5) {
-        meas.add(Rg(key, cs_noise, z, d.t_rn, d.R_rn));
-        meas_plain.add(Rg(key, cs_base, z, d.t_rn, d.R_rn));
+        const auto nb = sigma1(opts.cs_sigma * k_gs);
+        meas.add(Rg(key, robust(nb), z, d.t_rn, d.R_rn));
+        meas_plain.add(Rg(key, nb, z, d.t_rn, d.R_rn));
       } else if (opts.mode == Mode::Cs && e.src == Src::Cs) {
         // Reflector Rl is at UWB anchor a with cs_link_for_anchor = [5 4 2 1 3].
         static const int anchor_of_link[6] = {0, 4, 3, 5, 2, 1};
@@ -755,17 +776,18 @@ int main(int argc, char** argv) {
               c.known ? 0.0
                       : std::max(0.0, std::round((r_pred - c.z) / kAliasPeriod));
           const double zk = c.z + n_alias * kAliasPeriod;
-          parnav::RangeFactor<gtsam::Pose3> f(X(k), cs_base, zk, c.p);
+          const double s_cs = opts.cs_sigma * tier(r_pred);
+          const auto nb = sigma1(s_cs);
+          parnav::RangeFactor<gtsam::Pose3> f(X(k), nb, zk, c.p);
           std::vector<gtsam::Matrix> H(1);
           const double e = f.unwhitenedError(est, H)(0);
-          const double S = (H[0] * P * H[0].transpose())(0, 0) +
-                           opts.cs_sigma * opts.cs_sigma;
+          const double S = (H[0] * P * H[0].transpose())(0, 0) + s_cs * s_cs;
           const bool ok =
               e * e / S <= opts.cs_gate &&
               (c.known || opts.cs_gate_chance <= 0.0 ||
                2.0 * std::sqrt(opts.cs_gate * S) / kAliasPeriod <= opts.cs_gate_chance);
           if (ok) {
-            meas.add(parnav::RangeFactor<gtsam::Pose3>(X(k), cs_noise, zk, c.p));
+            meas.add(parnav::RangeFactor<gtsam::Pose3>(X(k), robust(nb), zk, c.p));
             n_used[static_cast<int>(Src::Cs)]++;
           } else {
             ++n_cs_rejected;
