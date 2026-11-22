@@ -5,8 +5,8 @@
 % Reference:
 %   position  RTK (moving-base antenna, carrSoln fixed). The estimate is
 %             moved to the antenna: p + R_nb l_rear.
-%   yaw       RTK dual-antenna heading minus the 3.3 deg heading offset
-%             (mounting calibration). The estimate gives the heading of
+%   yaw       RTK dual-antenna heading (an offset of about 3.3 deg to the
+%             IMU yaw is not removed). The estimate gives the heading of
 %             R_nb b (b = baseline rear -> front in body), as HeadingFactor.
 %   roll, pitch  DUNE (the RTK has no roll or pitch).
 %
@@ -49,9 +49,6 @@ W1 = 3.5; W2 = 7.16;                               % IEEE column widths [in]
 % Lever arms (old body frame) [m], as run_bledar_plus.cpp
 l_rear = [-0.310 0.156 -0.300]; l_front = [0.153 -0.019 -0.302];
 b_head = l_front - l_rear;
-% Heading offset [deg], as run_bledar_plus.sh: the RTK heading is 3.3 deg
-% above the IMU yaw (mounting calibration, GNSS position only).
-head_offset_deg = 3.3;
 cs_link_for_anchor = [5 4 2 1 3];
 
 % Cases, as run_bledar_plus.sh: flight, mode, start, handover, end
@@ -70,7 +67,7 @@ for f = [2 4]
     g = readtable(fullfile(dd, 'gnss.csv')); g = g(g.carr == 2, :);
     S.rtk_t = g.time; S.rtk_p = [g.n g.e g.d];
     h = readtable(fullfile(dd, 'head.csv')); S.head_t = h.time;
-    S.head = deg2rad(h.heading_deg - head_offset_deg);
+    S.head = deg2rad(h.heading_deg);
     S.dune = readtable(fullfile(dd, 'dune.csv'));
     a = readtable(fullfile(dd, 'anchors.csv')); S.anchors = [a.n a.e a.d];
     r = readmatrix(fullfile(dd, 'radio.csv')); S.t_rn = r(1:3); S.R_rn = reshape(r(4:12), 3, 3)';
@@ -249,9 +246,8 @@ end
 fprintf(fid, '\\bottomrule\n');
 fprintf(fid, '\\end{tabular}}\\usebox{\\rmsebox}\\par\\vspace{2pt}\n');
 fprintf(fid, ['\\parbox{\\wd\\rmsebox}{\\footnotesize Position and yaw against RTK, roll ' ...
-              'and pitch against DUNE. Yaw: a constant %.1f$^\\circ$ offset between the RTK ' ...
-              'dual-antenna heading and the IMU yaw is removed (mounting calibration on ' ...
-              'the same flights).}\n'], head_offset_deg);
+              'and pitch against DUNE. Yaw includes a constant offset of about 3.3$^\\circ$ ' ...
+              'between the RTK dual-antenna heading and the IMU yaw (not removed).}\n']);
 
 fclose(fid);
 fprintf('Wrote figures to %s and the table to %s\n', fig_dir, tab_dir);
