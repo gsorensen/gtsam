@@ -12,6 +12,9 @@
  *                               ground station)
  *                        cs   : CS ranges to the five reflectors R1..R5
  *                        uwb  : UWB ranges to the five anchors
+ *                        cs + --estimate-beacons: CS multilateration with
+ *                               the reflector positions as states (online
+ *                               calibration); see below
  *                        dfbaro: DF azimuth/elevation + barometer height
  *                               (BaroFactorKnownPoint; pressure bias from
  *                               the GNSS height in the last 30 s before
@@ -20,7 +23,16 @@
  *                               (--gnss-cycle), NIS of the first GNSS fix
  *                               after each outage (IMU noise tuning)
  * The aiding factors have a Geman-McClure kernel, by default with the GTSAM
- * constant (c = 1, --gm-c).
+ * constant (c = 1, --gm-c; c <= 0: no kernel).
+ *
+ * --estimate-beacons (mode cs): the five reflector positions are states
+ * L(l), l = 1..5, with no prior. During the GNSS phase the CS ranges are kept
+ * with the GNSS-aided position of the keyframe. At the handover each
+ * reflector is initialised by trilateration of these ranges (linear least
+ * squares, then Gauss-Newton), and the kept ranges become unary range factors
+ * on L(l). After the handover the CS ranges are pose-reflector range factors.
+ * The L(l) timestamps are renewed at each keyframe, so the fixed-lag smoother
+ * never marginalises them. Output: beacons_cs.csv.
  *
  * NIS: for each aiding measurement after the handover, the program first
  * adds the IMU factor, then takes the predicted pose and its marginal
@@ -44,6 +56,7 @@
 #include <gtsam/nonlinear/IncrementalFixedLagSmoother.h>
 #include <gtsam/nonlinear/NonlinearFactorGraph.h>
 #include <gtsam/nonlinear/Values.h>
+#include <gtsam/sam/RangeFactor.h>
 
 #include <Eigen/Core>
 #include <algorithm>
@@ -65,6 +78,7 @@
 #include "RangeFactor.hpp"
 
 using gtsam::symbol_shorthand::B;
+using gtsam::symbol_shorthand::L;
 using gtsam::symbol_shorthand::V;
 using gtsam::symbol_shorthand::X;
 
@@ -120,6 +134,8 @@ struct Options {
   // from the IMU frame: with GNSS position only (--no-heading), the yaw
   // settles 3.2 deg (flight 4) and 3.4 deg (flight 2) below the RTK heading.
   double heading_offset_deg = 0.0;
+  // --estimate-beacons: CS reflector positions as states (mode cs).
+  bool estimate_beacons = false;
   // --range-tiers r1,r2,k1,k2,k3: DF azimuth/elevation and CS sigmas are
   // multiplied by k1 (range < r1), k2 (r1..r2) or k3 (>= r2). Range: from
   // the last estimate to the ground station (DF, CS R5 in dfcs) or to the
@@ -150,6 +166,7 @@ static void print_usage(const char* prog) {
       << "  --uwb-sigma <m>           UWB range sigma (default 1.5)\n"
       << "  --baro-sigma <m>          barometer height sigma (default 1)\n"
       << "  --no-heading              no dual-antenna heading factor\n"
+      << "  --estimate-beacons        cs mode: reflector positions as states\n"
       << "  --heading-offset <deg>    subtracted from the heading (default 0)\n"
       << "  --range-tiers <r1,r2,k1,k2,k3>  DF/CS sigma x k by range tier\n"
       << "  --gm-c <c>                Geman-McClure constant (default 1)\n"
@@ -199,6 +216,7 @@ static bool parse_args(int argc, char** argv, Options& o) {
     else if (a == "--gm-c") o.gm_c = std::stod(val());
     else if (a == "--cs-raw") o.cs_raw = true;
     else if (a == "--no-heading") o.no_heading = true;
+    else if (a == "--estimate-beacons") o.estimate_beacons = true;
     else if (a == "--heading-offset") o.heading_offset_deg = std::stod(val());
     else if (a == "--range-tiers") {
       std::stringstream ss(val());
@@ -432,6 +450,60 @@ static void static_calibrate(Data& d, double g, double& roll, double& pitch,
          pitch * 180 / M_PI);
 }
 
+// Range from a reflector state L to a known point p (GNSS phase).
+class BeaconRangeFactor : public gtsam::NoiseModelFactorN<gtsam::Point3> {
+  gtsam::Point3 p_;
+  double z_;
+
+ public:
+  BeaconRangeFactor(gtsam::Key k, const gtsam::Point3& p, double z,
+                    const gtsam::SharedNoiseModel& n)
+      : gtsam::NoiseModelFactorN<gtsam::Point3>(n, k), p_(p), z_(z) {}
+  gtsam::Vector evaluateError(const gtsam::Point3& l,
+                              gtsam::OptionalMatrixType H) const override {
+    const gtsam::Vector3 d = l - p_;
+    const double r = d.norm();
+    if (H) *H = (d / r).transpose();
+    return gtsam::Vector1(r - z_);
+  }
+};
+
+// Trilateration of one reflector from ranges z_i at known points p_i:
+// linear least squares on |p_i - l|^2 = z_i^2 (unknowns l and |l|^2), then
+// Gauss-Newton on the ranges. Returns false if the geometry is degenerate.
+static bool trilaterate(const std::vector<gtsam::Point3>& p,
+                        const std::vector<double>& z, gtsam::Point3& l,
+                        double& rms) {
+  const int n = static_cast<int>(p.size());
+  if (n < 10) return false;
+  Eigen::MatrixXd A(n, 4);
+  Eigen::VectorXd b(n);
+  for (int i = 0; i < n; ++i) {
+    A.row(i) << -2.0 * p[i].transpose(), 1.0;
+    b(i) = z[i] * z[i] - p[i].squaredNorm();
+  }
+  Eigen::JacobiSVD<Eigen::MatrixXd> svd(A, Eigen::ComputeThinU | Eigen::ComputeThinV);
+  const Eigen::VectorXd sv = svd.singularValues();
+  printf("    trilateration: %d ranges, singular values %.3g .. %.3g\n", n,
+         sv(0), sv(sv.size() - 1));
+  if (sv(sv.size() - 1) < 1e-9 * sv(0)) return false;
+  l = svd.solve(b).head<3>();
+  for (int it = 0; it < 20; ++it) {
+    Eigen::MatrixXd J(n, 3);
+    Eigen::VectorXd e(n);
+    for (int i = 0; i < n; ++i) {
+      const gtsam::Vector3 d = l - p[i];
+      J.row(i) = (d / d.norm()).transpose();
+      e(i) = d.norm() - z[i];
+    }
+    const gtsam::Vector3 dl = J.colPivHouseholderQr().solve(-e);
+    l += dl;
+    rms = std::sqrt(e.squaredNorm() / n);
+    if (dl.norm() < 1e-4) break;
+  }
+  return true;
+}
+
 // ============================================================================
 // Main
 // ============================================================================
@@ -512,6 +584,7 @@ int main(int argc, char** argv) {
   auto uwb_base = gtsam::noiseModel::Isotropic::Sigma(1, opts.uwb_sigma);
   auto baro_base = gtsam::noiseModel::Isotropic::Sigma(1, opts.baro_sigma);
   auto robust = [&](const gtsam::SharedNoiseModel& m) -> gtsam::SharedNoiseModel {
+    if (opts.gm_c <= 0.0) return m;  // no kernel
     return gtsam::noiseModel::Robust::Create(
         gtsam::noiseModel::mEstimator::GemanMcClure::Create(opts.gm_c), m);
   };
@@ -644,6 +717,20 @@ int main(int argc, char** argv) {
   const double kAliasPeriod = 299792458.0 / (2.0 * 1e6);  // CS, df = 1 MHz
   struct PendingCs { double z; gtsam::Point3 p; int ch; bool known; };
   size_t n_cs_rejected = 0;
+  // --estimate-beacons: CS ranges of the GNSS phase (link, range) not yet
+  // tied to a position, ranges with the GNSS-aided position, and the
+  // reflectors that have a state L(l).
+  const bool est_bcn = opts.estimate_beacons && opts.mode == Mode::Cs;
+  std::vector<std::pair<int, double>> bcn_pending;
+  std::vector<std::vector<gtsam::Point3>> bcn_p(6);
+  std::vector<std::vector<double>> bcn_z(6);
+  bool bcn_init = false, bcn_have[6] = {false, false, false, false, false, false};
+  double t_bcn_out = -1e300;
+  std::ofstream bcn_out;
+  if (est_bcn) {
+    bcn_out.open(opts.output_dir + "beacons_" + tag + ".csv");
+    bcn_out << "time,link,n,e,d,s_n,s_e,s_d\n";
+  }
 
   for (size_t idx = i0 + 1; idx < d.t.size() && d.t[idx] <= opts.end; ++idx) {
     const double t = d.t[idx];
@@ -655,6 +742,32 @@ int main(int argc, char** argv) {
     std::vector<PendingCs> pending_cs;
     std::vector<std::pair<Src, int>> meas_id;
     const bool aided = t >= opts.handover;
+    if (est_bcn && aided && !bcn_init) {
+      // Handover: initialise the reflectors from the GNSS-phase ranges.
+      bcn_init = true;
+      gtsam::NonlinearFactorGraph g0;
+      gtsam::Values v0;
+      gtsam::FixedLagSmoother::KeyTimestampMap ts0;
+      printf("Beacon initialisation at t=%.2f s\n", t);
+      for (int l = 1; l <= 5; ++l) {
+        gtsam::Point3 pl;
+        double rms = 0.0;
+        printf("  R%d:\n", l);
+        if (!trilaterate(bcn_p[l], bcn_z[l], pl, rms)) {
+          printf("    not initialised (too few ranges or degenerate)\n");
+          continue;
+        }
+        printf("    init [%.2f %.2f %.2f], range rms %.2f m\n", pl.x(), pl.y(),
+               pl.z(), rms);
+        bcn_have[l] = true;
+        v0.insert(L(l), pl);
+        ts0[L(l)] = t;
+        for (size_t i = 0; i < bcn_p[l].size(); ++i)
+          g0.add(BeaconRangeFactor(L(l), bcn_p[l][i], bcn_z[l][i],
+                                   robust(cs_base)));
+      }
+      smoother.update(g0, v0, ts0);
+    }
     // gnss mode: inside the on part of the cycle after the handover?
     const bool gnss_on =
         opts.mode == Mode::Gnss && aided &&
@@ -678,7 +791,10 @@ int main(int argc, char** argv) {
           meas.add(gtsam::GPSFactorArm(key, e.z, l_rear, gnss_noise));
         else if (e.src == Src::Head && !opts.no_heading)
           meas.add(HeadingFactor(key, z, baseline_b, head_noise));
-        else continue;
+        else if (est_bcn && e.src == Src::Cs) {
+          bcn_pending.emplace_back(e.ch, z);
+          continue;
+        } else continue;
         n_used[static_cast<int>(e.src)]++;
         continue;
       }
@@ -709,6 +825,11 @@ int main(int argc, char** argv) {
         const auto nb = sigma1(opts.cs_sigma * k_gs);
         meas.add(Rg(key, robust(nb), z, d.t_rn, d.R_rn));
         meas_plain.add(Rg(key, nb, z, d.t_rn, d.R_rn));
+      } else if (est_bcn && e.src == Src::Cs) {
+        if (!bcn_have[e.ch]) continue;
+        using RgL = gtsam::RangeFactor<gtsam::Pose3, gtsam::Point3>;
+        meas.add(RgL(key, L(e.ch), z, robust(cs_base)));
+        meas_plain.add(RgL(key, L(e.ch), z, cs_base));
       } else if (opts.mode == Mode::Cs && e.src == Src::Cs) {
         // Reflector Rl is at UWB anchor a with cs_link_for_anchor = [5 4 2 1 3].
         static const int anchor_of_link[6] = {0, 4, 3, 5, 2, 1};
@@ -744,6 +865,8 @@ int main(int argc, char** argv) {
     values.insert(V(k), pred.v());
     values.insert(B(k), prev_bias);
     ts[X(k)] = ts[V(k)] = ts[B(k)] = t;
+    for (int l = 1; l <= 5; ++l)
+      if (bcn_have[l]) ts[L(l)] = t;  // never marginalised
     try {
       if (!meas_plain.empty() || !pending_cs.empty()) {
         // Predicted pose and covariance (no measurement at k yet) -> NIS.
@@ -753,11 +876,16 @@ int main(int argc, char** argv) {
         for (size_t m = 0; m < meas_plain.size(); ++m) {
           auto f = std::dynamic_pointer_cast<gtsam::NoiseModelFactor>(
               meas_plain[m]);
-          std::vector<gtsam::Matrix> H(1);
+          std::vector<gtsam::Matrix> H(f->size());
           const gtsam::Vector e = f->unwhitenedError(est, H);
           const gtsam::Vector sig = f->noiseModel()->sigmas();
-          const gtsam::Matrix Sm = H[0] * P * H[0].transpose() +
-                                   gtsam::Matrix(sig.cwiseAbs2().asDiagonal());
+          gtsam::Matrix Sm = H[0] * P * H[0].transpose() +
+                             gtsam::Matrix(sig.cwiseAbs2().asDiagonal());
+          // Pose-reflector range: add the reflector marginal (the
+          // pose-reflector cross covariance is neglected).
+          if (f->size() == 2)
+            Sm += H[1] * smoother.marginalCovariance(f->keys()[1]) *
+                  H[1].transpose();
           // Scalar: innovation and S; GNSS (3D): |e| and trace(S).
           const double ev = e.size() == 1 ? e(0) : e.norm();
           const double S = Sm.trace();
@@ -808,6 +936,27 @@ int main(int argc, char** argv) {
       prev_bias = result.at<gtsam::imuBias::ConstantBias>(B(k));
       write_row(t, prev_state, prev_bias, smoother.marginalCovariance(X(k)),
                 smoother.marginalCovariance(V(k)), aided);
+      if (est_bcn && !bcn_init) {
+        // GNSS phase: tie the kept CS ranges to the GNSS-aided position.
+        for (const auto& c : bcn_pending) {
+          bcn_p[c.first].push_back(prev_state.position());
+          bcn_z[c.first].push_back(c.second);
+        }
+        bcn_pending.clear();
+      }
+      if (est_bcn && bcn_init && t - t_bcn_out >= 1.0) {
+        t_bcn_out = t;
+        for (int l = 1; l <= 5; ++l) {
+          if (!bcn_have[l]) continue;
+          const gtsam::Point3 pl = result.at<gtsam::Point3>(L(l));
+          const gtsam::Vector3 sl =
+              smoother.marginalCovariance(L(l)).diagonal().cwiseSqrt();
+          char buf[256];
+          std::snprintf(buf, sizeof buf, "%.3f,%d,%.4f,%.4f,%.4f,%.4g,%.4g,%.4g\n",
+                        t, l, pl.x(), pl.y(), pl.z(), sl(0), sl(1), sl(2));
+          bcn_out << buf;
+        }
+      }
     } catch (const std::exception& ex) {
       std::fprintf(stderr, "Exception at t=%.2f: %s\n", t, ex.what());
       return 2;
