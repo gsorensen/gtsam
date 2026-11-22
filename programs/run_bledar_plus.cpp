@@ -32,7 +32,8 @@
  * squares, then Gauss-Newton), and the kept ranges become unary range factors
  * on L(l). After the handover the CS ranges are pose-reflector range factors.
  * The L(l) timestamps are renewed at each keyframe, so the fixed-lag smoother
- * never marginalises them. Output: beacons_cs.csv.
+ * never marginalises them. Output: beacons_cs.csv (estimate and 1-sigma every
+ * second) and beacons_init_cs.csv (initial guess from the trilateration).
  *
  * NIS: for each aiding measurement after the handover, the program first
  * adds the IMU factor, then takes the predicted pose and its marginal
@@ -731,10 +732,13 @@ int main(int argc, char** argv) {
   std::vector<std::vector<double>> bcn_z(6);
   bool bcn_init = false, bcn_have[6] = {false, false, false, false, false, false};
   double t_bcn_out = -1e300;
-  std::ofstream bcn_out;
+  std::ofstream bcn_out, bcn_init_out;
   if (est_bcn) {
     bcn_out.open(opts.output_dir + "beacons_" + tag + ".csv");
     bcn_out << "time,link,n,e,d,s_n,s_e,s_d\n";
+    // Initial guess of each reflector (trilateration at the handover).
+    bcn_init_out.open(opts.output_dir + "beacons_init_" + tag + ".csv");
+    bcn_init_out << "link,n,e,d,range_rms,n_ranges\n";
   }
 
   for (size_t idx = i0 + 1; idx < d.t.size() && d.t[idx] <= opts.end; ++idx) {
@@ -764,6 +768,8 @@ int main(int argc, char** argv) {
         }
         printf("    init [%.2f %.2f %.2f], range rms %.2f m\n", pl.x(), pl.y(),
                pl.z(), rms);
+        bcn_init_out << l << "," << pl.x() << "," << pl.y() << "," << pl.z()
+                     << "," << rms << "," << bcn_p[l].size() << "\n";
         bcn_have[l] = true;
         v0.insert(L(l), pl);
         ts0[L(l)] = t;

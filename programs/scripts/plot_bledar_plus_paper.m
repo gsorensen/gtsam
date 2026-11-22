@@ -25,10 +25,10 @@
 %                                          vs surveyed reflectors (double)
 %   figures/bledar_plus_f4_bcn_pos.pdf     reflector position error and
 %                                          +-3 sigma over time (double)
-%   figures/bledar_plus_f4_bcn_plan.pdf    plan view: survey, start and
-%                                          final estimate (single column)
-%   tables/bledar_plus_bcn_pos.tex         reflector error at the handover
-%                                          and at the end
+%   figures/bledar_plus_f4_bcn_plan.pdf    plan view: survey, initial guess
+%                                          and final estimate (single column)
+%   tables/bledar_plus_bcn_pos.tex         reflector survey, initial guess
+%                                          (trilateration) and final estimate
 %   tables/bledar_plus_bcn_rmse.tex        navigation RMSE of the three runs
 %
 % Input: <root>/data/f<F>/*.csv (export_t9_estimation.m) and
@@ -313,37 +313,43 @@ if isfolder(fullfile(bdir, 'est'))
     lg.Layout.Tile = 'north';
     exportgraphics(fig, fullfile(fig_dir, 'bledar_plus_f4_bcn_pos.pdf'), 'ContentType', 'vector');
 
-    % Plan view: survey, start (handover) and final estimate with 3-sigma
+    % Initial guess of each reflector: trilateration at the handover
+    B0 = readtable(fullfile(bdir, 'est', 'beacons_init_cs.csv'));
+
+    % Plan view: survey, initial guess and final estimate with 3-sigma
     fig = figure('Units', 'inches', 'Position', [1 1 W1 3.2], 'Color', 'w');
     ax = axes(fig); hold(ax, 'on'); grid(ax, 'on'); box(ax, 'on'); axis(ax, 'equal');
     m = S.rtk_t >= 236;
     plot(ax, S.rtk_p(m,2), S.rtk_p(m,1), '-', 'Color', [0.75 0.75 0.75], 'LineWidth', 0.4, 'DisplayName', 'RTK track');
-    ph = gobjects(3, 1); tab = nan(5, 9);
+    ph = gobjects(3, 1); tab = nan(5, 12);
     for l = 1:5
         b = B(B.link == l, :); tru = S.anchors(anchor_of_link(l), :); c = colour_palette(l,:);
-        p0 = [b.n(1) b.e(1) b.d(1)]; p1 = [b.n(end) b.e(end) b.d(end)];
+        k0 = find(B0.link == l, 1);
+        p0 = [B0.n(k0) B0.e(k0) B0.d(k0)]; p1 = [b.n(end) b.e(end) b.d(end)];
         s1 = 3 * [b.s_n(end) b.s_e(end)];
         a = linspace(0, 2*pi, 60);
         plot(ax, p1(2) + s1(2)*cos(a), p1(1) + s1(1)*sin(a), '-', 'Color', c, 'LineWidth', 0.5, 'HandleVisibility', 'off');
         plot(ax, [tru(2) p0(2) p1(2)], [tru(1) p0(1) p1(1)], ':', 'Color', c, 'HandleVisibility', 'off');
         ph(1) = plot(ax, tru(2), tru(1), 'o', 'Color', c, 'MarkerSize', 6, 'LineWidth', 1.2, 'DisplayName', 'Survey');
-        ph(2) = plot(ax, p0(2), p0(1), 'x', 'Color', c, 'MarkerSize', 6, 'LineWidth', 1.2, 'DisplayName', 'At handover');
+        ph(2) = plot(ax, p0(2), p0(1), 'x', 'Color', c, 'MarkerSize', 6, 'LineWidth', 1.2, 'DisplayName', 'Initial guess');
         ph(3) = plot(ax, p1(2), p1(1), '.', 'Color', c, 'MarkerSize', 14, 'DisplayName', 'Final ($3\sigma$)');
         text(ax, tru(2) + 2, tru(1) + 2, sprintf('R%d', l), 'Color', c, 'FontSize', 7);
-        tab(l, :) = [p0 - tru, norm(p0 - tru), p1 - tru, norm(p1 - tru), ...
+        tab(l, :) = [tru, p0, norm(p0 - tru), p1, norm(p1 - tru), ...
                      3 * norm([b.s_n(end) b.s_e(end) b.s_d(end)])];
     end
     xlabel(ax, 'East [m]'); ylabel(ax, 'North [m]');
     legend(ax, ph, 'Location', 'southoutside', 'NumColumns', 3, 'FontSize', 6);
     exportgraphics(fig, fullfile(fig_dir, 'bledar_plus_f4_bcn_plan.pdf'), 'ContentType', 'vector');
 
-    % Table: reflector error at the handover and at the end
+    % Table: survey, initial guess (trilateration) and final estimate
     fid = fopen(fullfile(tab_dir, 'bledar_plus_bcn_pos.tex'), 'w');
-    fprintf(fid, '%% Reflector position error (estimate - survey) [m]. Made by plot_bledar_plus_paper.m\n');
-    fprintf(fid, '\\begin{tabular}{lrrrrrrrrr}\n\\toprule\n');
-    fprintf(fid, ' & \\multicolumn{4}{c}{At the handover} & \\multicolumn{5}{c}{At the end} \\\\\n');
-    fprintf(fid, '\\cmidrule(lr){2-5}\\cmidrule(lr){6-10}\n');
-    fprintf(fid, 'Reflector & N & E & D & $|e|$ & N & E & D & $|e|$ & $3\\sigma$ \\\\\n\\midrule\n');
+    fprintf(fid, '%% Reflector positions [m], local NED (origin UWB 1). Made by plot_bledar_plus_paper.m\n');
+    fprintf(fid, '\\begin{tabular}{lrrrrrrrrrrrr}\n\\toprule\n');
+    fprintf(fid, [' & \\multicolumn{3}{c}{Survey} & \\multicolumn{4}{c}{Initial guess} & ' ...
+                  '\\multicolumn{5}{c}{Final estimate} \\\\\n']);
+    fprintf(fid, '\\cmidrule(lr){2-4}\\cmidrule(lr){5-8}\\cmidrule(lr){9-13}\n');
+    fprintf(fid, ['Reflector & N & E & D & N & E & D & $|e|$ & N & E & D & $|e|$ & ' ...
+                  '$3\\sigma$ \\\\\n\\midrule\n']);
     for l = 1:5
         fprintf(fid, 'R%d', l); fprintf(fid, ' & %.2f', tab(l, :)); fprintf(fid, ' \\\\\n');
     end
