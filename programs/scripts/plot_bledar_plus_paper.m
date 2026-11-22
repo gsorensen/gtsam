@@ -237,7 +237,8 @@ end
 fid = fopen(fullfile(tab_dir, 'bledar_plus_rmse_rtk.tex'), 'w');
 fprintf(fid, '%% RMSE after the handover. Position and yaw: RTK; roll, pitch: DUNE.\n');
 fprintf(fid, '%% Made by plot_bledar_plus_paper.m\n');
-fprintf(fid, '\\begin{tabular}{llrrrrrrrr}\n\\toprule\n');
+fprintf(fid, '\\ifdefined\\rmsebox\\else\\newsavebox\\rmsebox\\fi\n');
+fprintf(fid, '\\sbox\\rmsebox{\\begin{tabular}{llrrrrrrrr}\n\\toprule\n');
 fprintf(fid, ' & & \\multicolumn{5}{c}{Position [m]} & \\multicolumn{3}{c}{Attitude [deg]} \\\\\n');
 fprintf(fid, '\\cmidrule(lr){3-7}\\cmidrule(lr){8-10}\n');
 fprintf(fid, 'Flight & Aiding & N & E & D & Hor. & 3D & Roll & Pitch & Yaw \\\\\n\\midrule\n');
@@ -245,7 +246,13 @@ for ci = 1:numel(cases)
     fprintf(fid, '%d & %s', cases(ci).f, mode_name(cases(ci).mode));
     fprintf(fid, ' & %.2f', rmse(ci, :)); fprintf(fid, ' \\\\\n');
 end
-fprintf(fid, '\\bottomrule\n\\end{tabular}\n');
+fprintf(fid, '\\bottomrule\n');
+fprintf(fid, '\\end{tabular}}\\usebox{\\rmsebox}\\par\\vspace{2pt}\n');
+fprintf(fid, ['\\parbox{\\wd\\rmsebox}{\\footnotesize Position and yaw against RTK, roll ' ...
+              'and pitch against DUNE. Yaw: a constant %.1f$^\\circ$ offset between the RTK ' ...
+              'dual-antenna heading and the IMU yaw is removed (mounting calibration on ' ...
+              'the same flights).}\n'], head_offset_deg);
+
 fclose(fid);
 fprintf('Wrote figures to %s and the table to %s\n', fig_dir, tab_dir);
 
