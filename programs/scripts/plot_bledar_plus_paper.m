@@ -51,9 +51,11 @@ b_head = l_front - l_rear;
 cs_link_for_anchor = [5 4 2 1 3];
 
 % Cases, as run_bledar_plus.sh: flight, mode, start, handover, end
-cases = struct('f', {2, 4, 4, 4}, 'mode', {'dfcs', 'dfcs', 'cs', 'uwb'}, ...
-               't0', {1043, 236, 236, 236}, 'tho', {1193, 286, 286, 286}, 't1', {1700, inf, inf, inf});
-mode_name = containers.Map({'dfcs', 'cs', 'uwb'}, {'DF+CS', 'CS multilateration', 'UWB multilateration'});
+cases = struct('f', {2, 2, 4, 4, 4}, 'mode', {'dfcs', 'dfbaro', 'dfcs', 'cs', 'uwb'}, ...
+               't0', {1043, 1043, 236, 236, 236}, 'tho', {1193, 1193, 286, 286, 286}, ...
+               't1', {1700, 1700, inf, inf, inf});
+mode_name = containers.Map({'dfcs', 'dfbaro', 'cs', 'uwb'}, ...
+                           {'DF+CS', 'DF+baro', 'CS multilateration', 'UWB multilateration'});
 % DOP sigmas (RTK residual robust std, as run_bledar_plus.sh): az, el [deg], CS [m]
 dop_sig = containers.Map({2, 4}, {[0.93 0.92 1.27], [2.91 1.30 1.27]});
 
@@ -190,7 +192,8 @@ for ci = 1:numel(cases)
 end
 
 %% Figure: all cases of one flight, error and +-3 sigma (shaded, colour of the case)
-mode_col = containers.Map({'dfcs', 'cs', 'uwb'}, {colour_palette(1,:), colour_palette(3,:), colour_palette(6,:)});
+mode_col = containers.Map({'dfcs', 'dfbaro', 'cs', 'uwb'}, ...
+                          {colour_palette(1,:), colour_palette(4,:), colour_palette(3,:), colour_palette(6,:)});
 for f = unique([cases.f])
     cf = find([cases.f] == f); S = D.(sprintf('f%d', f)); tho = cases(cf(1)).tho;
     fig = figure('Units', 'inches', 'Position', [1 1 W2 3.6], 'Color', 'w');

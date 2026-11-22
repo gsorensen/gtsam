@@ -12,6 +12,10 @@
  *                               ground station)
  *                        cs   : CS ranges to the five reflectors R1..R5
  *                        uwb  : UWB ranges to the five anchors
+ *                        dfbaro: DF azimuth/elevation + barometer height
+ *                               (BaroFactorKnownPoint; pressure bias from
+ *                               the GNSS height in the last 30 s before
+ *                               the handover)
  *                        gnss : GNSS and heading with a repeated outage
  *                               (--gnss-cycle), NIS of the first GNSS fix
  *                               after each outage (IMU noise tuning)
@@ -55,6 +59,7 @@
 #include <vector>
 
 #include "AzimuthFactor.hpp"
+#include "BaroFactorKnownPoint.hpp"
 #include "CovarianceFrames.hpp"
 #include "ElevationFactor.hpp"
 #include "RangeFactor.hpp"
@@ -70,7 +75,7 @@ static inline double wrap_pi(double a) { return std::atan2(std::sin(a), std::cos
 // Options
 // ============================================================================
 
-enum class Mode { DfCs, Cs, Uwb, Gnss };
+enum class Mode { DfCs, Cs, Uwb, Gnss, DfBaro };
 
 struct Options {
   std::string data_dir, output_dir;
@@ -91,6 +96,9 @@ struct Options {
   double head_sigma_deg = 1.0;
   double df_az_sigma_deg = 5.0, df_el_sigma_deg = 5.0;  // as run_bledar
   double cs_sigma = 3.5, uwb_sigma = 1.5;
+  // Barometer height [m]. Flight 2: robust std of the baro height against
+  // RTK 0.6 m, offset drift about 2 m over the flight.
+  double baro_sigma = 1.0;
   double gm_c = 1.0;  // Geman-McClure constant (GTSAM default 1)
   // --cs-raw: CS ranges from cs_raw.csv (in [0, P), no ambiguity resolution).
   // --cs-gate g > 0: each CS range takes the alias r + kP nearest to the
@@ -115,7 +123,7 @@ struct Options {
 static void print_usage(const char* prog) {
   std::cerr
       << "Usage: " << prog << " --data-dir <dir> --output-dir <dir>\n"
-      << "         --mode {dfcs|cs|uwb|gnss} --start <s> --handover <s> [--end <s>]\n"
+      << "         --mode {dfcs|cs|uwb|gnss|dfbaro} --start <s> --handover <s> [--end <s>]\n"
       << "  --gnss-sigma <h,v>        GNSS sigma [m] (default 0.5,1.0)\n"
       << "  --gnss-cycle <on,off>     gnss mode: GNSS on/off after the handover\n"
       << "                            [s] (default 20,10)\n"
@@ -127,6 +135,7 @@ static void print_usage(const char* prog) {
       << "  --df-el-sigma <deg>       DF elevation sigma (default 5)\n"
       << "  --cs-sigma <m>            CS range sigma (default 3.5)\n"
       << "  --uwb-sigma <m>           UWB range sigma (default 1.5)\n"
+      << "  --baro-sigma <m>          barometer height sigma (default 1)\n"
       << "  --gm-c <c>                Geman-McClure constant (default 1)\n"
       << "  --cs-raw                  CS from cs_raw.csv (no ambiguity resolution)\n"
       << "  --cs-resolved             with --cs-raw: keep the resolver alias where\n"
@@ -156,6 +165,7 @@ static bool parse_args(int argc, char** argv, Options& o) {
       else if (m == "cs") o.mode = Mode::Cs;
       else if (m == "uwb") o.mode = Mode::Uwb;
       else if (m == "gnss") o.mode = Mode::Gnss;
+      else if (m == "dfbaro") o.mode = Mode::DfBaro;
       else { std::cerr << "Unknown --mode " << m << "\n"; return false; }
     }
     else if (a == "--start") o.start = std::stod(val());
@@ -169,6 +179,7 @@ static bool parse_args(int argc, char** argv, Options& o) {
     else if (a == "--df-el-sigma") o.df_el_sigma_deg = std::stod(val());
     else if (a == "--cs-sigma") o.cs_sigma = std::stod(val());
     else if (a == "--uwb-sigma") o.uwb_sigma = std::stod(val());
+    else if (a == "--baro-sigma") o.baro_sigma = std::stod(val());
     else if (a == "--gm-c") o.gm_c = std::stod(val());
     else if (a == "--cs-raw") o.cs_raw = true;
     else if (a == "--cs-resolved") o.cs_resolved = true;
@@ -240,14 +251,15 @@ static std::vector<std::vector<double>> read_csv(const std::string& path) {
   return rows;
 }
 
-enum class Src { Gnss, Head, DfAz, DfEl, Cs, Uwb };
+enum class Src { Gnss, Head, DfAz, DfEl, Cs, Uwb, Baro };
 
 struct Event {
   double t;
   Src src;
   int ch;               // CS link (1..5) or UWB anchor (1..5); 0 otherwise
   Eigen::Vector3d z;    // GNSS: NED; else z(0) = value (CS: z(1) = 1 if
-                        // the alias is known from the resolver)
+                        // the alias is known from the resolver; baro:
+                        // pressure [kPa])
 };
 
 struct Data {
@@ -294,6 +306,10 @@ static Data load_data(const std::string& dir, const double* cs_offset,
   for (const auto& r : read_csv(path("uwb.csv")))
     d.ev.push_back({r[0], Src::Uwb, static_cast<int>(r[1]),
                     Eigen::Vector3d(r[2] - uwb_offset[static_cast<int>(r[1]) - 1], 0, 0)});
+  // Barometer (DUNE), optional: flights without baro.csv have no baro.
+  if (std::ifstream(path("baro.csv")))
+    for (const auto& r : read_csv(path("baro.csv")))
+      d.ev.push_back({r[0], Src::Baro, 0, Eigen::Vector3d(r[1], 0, 0)});
   std::stable_sort(d.ev.begin(), d.ev.end(),
                    [](const Event& a, const Event& b) { return a.t < b.t; });
   for (const auto& r : read_csv(path("anchors.csv")))
@@ -397,7 +413,7 @@ static void static_calibrate(Data& d, double g, double& roll, double& pitch,
 int main(int argc, char** argv) {
   Options opts;
   if (!parse_args(argc, argv, opts)) return 1;
-  const char* mode_tag[] = {"dfcs", "cs", "uwb", "gnss"};
+  const char* mode_tag[] = {"dfcs", "cs", "uwb", "gnss", "dfbaro"};
   const std::string tag = mode_tag[static_cast<int>(opts.mode)];
 
   Data d = load_data(opts.data_dir, opts.cs_offset, opts.uwb_offset,
@@ -470,13 +486,45 @@ int main(int argc, char** argv) {
       gtsam::noiseModel::Isotropic::Sigma(1, deg2rad(opts.df_el_sigma_deg));
   auto cs_base = gtsam::noiseModel::Isotropic::Sigma(1, opts.cs_sigma);
   auto uwb_base = gtsam::noiseModel::Isotropic::Sigma(1, opts.uwb_sigma);
+  auto baro_base = gtsam::noiseModel::Isotropic::Sigma(1, opts.baro_sigma);
   auto robust = [&](const gtsam::SharedNoiseModel& m) -> gtsam::SharedNoiseModel {
     return gtsam::noiseModel::Robust::Create(
         gtsam::noiseModel::mEstimator::GemanMcClure::Create(opts.gm_c), m);
   };
   auto az_noise = robust(az_base), el_noise = robust(el_base),
        cs_noise = robust(cs_base),
-       uwb_noise = robust(uwb_base);
+       uwb_noise = robust(uwb_base), baro_noise = robust(baro_base);
+
+  // --- Barometer pressure bias (dfbaro): known-point bias against the IMU
+  // height from GNSS (antenna height + l_rear.z, near level) in the last
+  // 30 s before the handover; median over the samples. Height is local
+  // (up from the origin, UWB anchor 1).
+  using Baro = parnav::BaroFactorKnownPoint<gtsam::Pose3>;
+  double baro_bias = 0.0;
+  if (opts.mode == Mode::DfBaro) {
+    std::vector<std::pair<double, double>> gh;  // (t, IMU height)
+    for (const auto& e : d.ev)
+      if (e.src == Src::Gnss) gh.emplace_back(e.t, -e.z(2) + l_rear.z());
+    std::vector<double> b;
+    for (const auto& e : d.ev) {
+      if (e.src != Src::Baro || e.t < opts.handover - 30.0 || e.t >= opts.handover)
+        continue;
+      auto it = std::lower_bound(gh.begin(), gh.end(), std::make_pair(e.t, -1e300));
+      if (it == gh.end() || it == gh.begin()) continue;
+      const auto& a = *(it - 1);
+      if (it->first - a.first > 1.5) continue;  // GNSS at 1 Hz
+      const double h = a.second + (it->second - a.second) * (e.t - a.first) /
+                                      (it->first - a.first);
+      b.push_back(Baro::known_point_bias(e.z(0), h));
+    }
+    if (b.empty()) {
+      std::cerr << "dfbaro: no baro and GNSS samples before the handover\n";
+      return 1;
+    }
+    std::nth_element(b.begin(), b.begin() + b.size() / 2, b.end());
+    baro_bias = b[b.size() / 2];
+    printf("Baro pressure bias %.4f kPa (%zu samples)\n", baro_bias, b.size());
+  }
 
   // --- Priors ---
   auto pose_prior = gtsam::noiseModel::Diagonal::Sigmas(
@@ -528,7 +576,7 @@ int main(int argc, char** argv) {
          "s_pn,s_pe,s_pd,s_vn,s_ve,s_vd,s_roll,s_pitch,s_yaw,"
          "ba_x,ba_y,ba_z,bg_x,bg_y,bg_z,aided\n";
   nis_out << "time,source,channel,innovation,S,nis\n";
-  const char* src_name[] = {"gnss", "head", "df_az", "df_el", "cs", "uwb"};
+  const char* src_name[] = {"gnss", "head", "df_az", "df_el", "cs", "uwb", "baro"};
   auto write_row = [&](double t, const gtsam::NavState& s,
                        const gtsam::imuBias::ConstantBias& b,
                        const gtsam::Matrix& Cx, const gtsam::Matrix& Cv,
@@ -559,7 +607,7 @@ int main(int argc, char** argv) {
   while (ie < d.ev.size() && d.ev[ie].t <= d.t[i0]) ++ie;
   int k = 0;
   double t_last_key = d.t[i0];
-  size_t n_used[6] = {0, 0, 0, 0, 0, 0};
+  size_t n_used[7] = {0, 0, 0, 0, 0, 0, 0};
   bool first_after_outage = false;
   const bool gate_cs = opts.cs_gate > 0.0;
   const double kAliasPeriod = 299792458.0 / (2.0 * 1e6);  // CS, df = 1 MHz
@@ -606,10 +654,11 @@ int main(int argc, char** argv) {
       using Az = parnav::AzimuthFactor<gtsam::Pose3>;
       using El = parnav::ElevationFactor<gtsam::Pose3>;
       using Rg = parnav::RangeFactor<gtsam::Pose3>;
-      if (opts.mode == Mode::DfCs && e.src == Src::DfAz) {
+      const bool df_mode = opts.mode == Mode::DfCs || opts.mode == Mode::DfBaro;
+      if (df_mode && e.src == Src::DfAz) {
         meas.add(Az(key, az_noise, z, d.t_rn, d.R_rn));
         meas_plain.add(Az(key, az_base, z, d.t_rn, d.R_rn));
-      } else if (opts.mode == Mode::DfCs && e.src == Src::DfEl) {
+      } else if (df_mode && e.src == Src::DfEl) {
         meas.add(El(key, el_noise, z, d.t_rn, d.R_rn));
         meas_plain.add(El(key, el_base, z, d.t_rn, d.R_rn));
       } else if (gate_cs && e.src == Src::Cs &&
@@ -631,6 +680,9 @@ int main(int argc, char** argv) {
         const gtsam::Point3& pl = d.anchors[anchor_of_link[e.ch] - 1];
         meas.add(Rg(key, cs_noise, z, pl));
         meas_plain.add(Rg(key, cs_base, z, pl));
+      } else if (opts.mode == Mode::DfBaro && e.src == Src::Baro) {
+        meas.add(Baro(key, z, baro_bias, baro_noise));
+        meas_plain.add(Baro(key, z, baro_bias, baro_base));
       } else if (opts.mode == Mode::Uwb && e.src == Src::Uwb) {
         const gtsam::Point3& pa = d.anchors[e.ch - 1];
         meas.add(Rg(key, uwb_noise, z, pa));
@@ -732,8 +784,9 @@ int main(int argc, char** argv) {
   if (gate_cs) printf("CS gate %.2f: %zu accepted, %zu rejected\n", opts.cs_gate,
                       n_used[static_cast<int>(Src::Cs)], n_cs_rejected);
   printf("Mode %s: %d keyframes. Used: gnss %zu, head %zu, df %zu, cs %zu, "
-         "uwb %zu\n",
-         tag.c_str(), k, n_used[0], n_used[1], n_used[2], n_used[4], n_used[5]);
+         "uwb %zu, baro %zu\n",
+         tag.c_str(), k, n_used[0], n_used[1], n_used[2], n_used[4], n_used[5],
+         n_used[6]);
   printf("Wrote %sest_%s.csv and %snis_%s.csv\n", opts.output_dir.c_str(),
          tag.c_str(), opts.output_dir.c_str(), tag.c_str());
   return 0;

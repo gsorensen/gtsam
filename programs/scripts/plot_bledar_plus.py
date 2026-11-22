@@ -30,14 +30,15 @@ import matplotlib.pyplot as plt
 plt.rcParams.update({"font.family": "serif", "font.serif": ["cmr10"],
                      "mathtext.fontset": "cm", "axes.formatter.use_mathtext": True,
                      "font.size": 8, "axes.grid": True, "grid.alpha": 0.3})
-MODE = {"dfcs": "DF+CS", "cs": "CS multilateration", "uwb": "UWB multilateration"}
+MODE = {"dfcs": "DF+CS", "dfbaro": "DF+baro", "cs": "CS multilateration",
+        "uwb": "UWB multilateration"}
 ERR = [("pn", "$p_N$ [m]"), ("pe", "$p_E$ [m]"), ("pd", "$p_D$ [m]"),
        ("vn", "$v_N$ [m/s]"), ("ve", "$v_E$ [m/s]"), ("vd", "$v_D$ [m/s]"),
        ("roll", "Roll [deg]"), ("pitch", "Pitch [deg]"), ("yaw", "Yaw [deg]")]
 ANG = {"roll", "pitch", "yaw"}
 LO, HI = chi2.ppf(0.025, 1), chi2.ppf(0.975, 1)
 SRC = [("df_az", "DF azimuth"), ("df_el", "DF elevation"), ("cs", "CS range"),
-       ("uwb", "UWB range")]
+       ("uwb", "UWB range"), ("baro", "Baro height")]
 
 
 def errors(est, dune):

@@ -40,6 +40,9 @@ cmake --build "$REPO/_build" --target run_bledar_plus -j8
 #   the prediction and a NIS gate of 6.63 (chi2(1), 99 %), sigma 3 m, and the
 #   ground offset 2.57 m (--cs-raw --cs-gate). This is fragile: sigma 2 m
 #   diverges, and wrong aliases pass the gate after the far legs.
+# - Flight 2 DF+baro: DF az/el and the DUNE barometer (sigma 1 m, pressure
+#   bias from the GNSS height in the 30 s before the handover). DF 1-3 deg
+#   diverges.
 # - DF: 5 deg (run_bledar). The RTK residual std (flight 4: 2.91/1.30 deg,
 #   flight 2: 0.93/0.92 deg) makes DF+CS drift with Geman-McClure c = 1.
 CSO4=2.663,2.582,2.010,2.139,3.624   # CS R1..R5 [m]
@@ -49,6 +52,7 @@ Z=0,0,0,0,0
 # extra (options joined with +, - for none)
 CASES=(
   "2 dfcs 1043 1193 1700 5 5 3.0 0.24 0,0,0,0,2.57 $Z --cs-raw+--cs-gate+6.63"
+  "2 dfbaro 1043 1193 1700 5 5 3.0 0.24 $Z $Z --baro-sigma+1"
   "4 dfcs 236 286 1e12 5 5 1.27 0.24 $CSO4 $UWO4 -"
   "4 cs 236 286 1e12 5 5 1.27 0.24 $CSO4 $UWO4 -"
   "4 uwb 236 286 1e12 5 5 1.27 0.24 $CSO4 $UWO4 -"
