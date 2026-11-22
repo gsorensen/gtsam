@@ -112,6 +112,14 @@ struct Options {
   // accepted (cs.csv) keeps the resolver alias; it is gated, but without
   // the chance limit.
   bool cs_raw = false, cs_resolved = false;
+  // --no-heading: no dual-antenna heading factor (the initial yaw still
+  // comes from the heading). Test of the heading reference.
+  bool no_heading = false;
+  // --heading-offset [deg]: subtracted from the measured dual-antenna
+  // heading (also for the initial yaw). The heading of the baseline differs
+  // from the IMU frame: with GNSS position only (--no-heading), the yaw
+  // settles 3.2 deg (flight 4) and 3.4 deg (flight 2) below the RTK heading.
+  double heading_offset_deg = 0.0;
   double cs_gate = 0.0, cs_gate_chance = 0.0;
   // Constant range offsets [m], subtracted from the measured ranges: CS by
   // reflector R1..R5, UWB by anchor 1..5 (calibration against RTK).
@@ -136,6 +144,8 @@ static void print_usage(const char* prog) {
       << "  --cs-sigma <m>            CS range sigma (default 3.5)\n"
       << "  --uwb-sigma <m>           UWB range sigma (default 1.5)\n"
       << "  --baro-sigma <m>          barometer height sigma (default 1)\n"
+      << "  --no-heading              no dual-antenna heading factor\n"
+      << "  --heading-offset <deg>    subtracted from the heading (default 0)\n"
       << "  --gm-c <c>                Geman-McClure constant (default 1)\n"
       << "  --cs-raw                  CS from cs_raw.csv (no ambiguity resolution)\n"
       << "  --cs-resolved             with --cs-raw: keep the resolver alias where\n"
@@ -182,6 +192,8 @@ static bool parse_args(int argc, char** argv, Options& o) {
     else if (a == "--baro-sigma") o.baro_sigma = std::stod(val());
     else if (a == "--gm-c") o.gm_c = std::stod(val());
     else if (a == "--cs-raw") o.cs_raw = true;
+    else if (a == "--no-heading") o.no_heading = true;
+    else if (a == "--heading-offset") o.heading_offset_deg = std::stod(val());
     else if (a == "--cs-resolved") o.cs_resolved = true;
     else if (a == "--cs-gate") o.cs_gate = std::stod(val());
     else if (a == "--cs-gate-chance") o.cs_gate_chance = std::stod(val());
@@ -419,6 +431,8 @@ int main(int argc, char** argv) {
   Data d = load_data(opts.data_dir, opts.cs_offset, opts.uwb_offset,
                      opts.cs_raw ? "cs_raw.csv" : "cs.csv",
                      opts.cs_raw && opts.cs_resolved);
+  for (auto& e : d.ev)
+    if (e.src == Src::Head) e.z(0) -= deg2rad(opts.heading_offset_deg);
   const double g = normal_gravity_wgs84(deg2rad(opts.latitude_deg),
                                         opts.ellipsoid_height);
 
@@ -645,7 +659,7 @@ int main(int argc, char** argv) {
       if (!aided || gnss_on) {
         if (e.src == Src::Gnss)
           meas.add(gtsam::GPSFactorArm(key, e.z, l_rear, gnss_noise));
-        else if (e.src == Src::Head)
+        else if (e.src == Src::Head && !opts.no_heading)
           meas.add(HeadingFactor(key, z, baseline_b, head_noise));
         else continue;
         n_used[static_cast<int>(e.src)]++;

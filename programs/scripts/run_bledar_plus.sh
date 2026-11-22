@@ -45,6 +45,10 @@ cmake --build "$REPO/_build" --target run_bledar_plus -j8
 #   diverges.
 # - DF: 5 deg (run_bledar). The RTK residual std (flight 4: 2.91/1.30 deg,
 #   flight 2: 0.93/0.92 deg) makes DF+CS drift with Geman-McClure c = 1.
+# - Heading offset: the dual-antenna heading is 3.3 deg above the IMU yaw
+#   (GNSS position only, --no-heading: 3.2 deg flight 4, 3.4 deg flight 2).
+#   Mounting calibration, in-sample. plot_bledar_plus_paper.m uses the same.
+HEAD_OFF=3.3
 CSO4=2.663,2.582,2.010,2.139,3.624   # CS R1..R5 [m]
 UWO4=1.465,1.253,1.576,1.534,1.241   # UWB anchors 1..5 [m]
 Z=0,0,0,0,0
@@ -67,7 +71,7 @@ for c in "${CASES[@]}"; do
   "$BIN" --data-dir "$ROOT/data/f$f" --output-dir "$out" --mode "$mode" \
     --start "$t0" --handover "$tho" --end "$t1" --df-az-sigma "$saz" \
     --df-el-sigma "$sel" --cs-sigma "$scs" --uwb-sigma "$suwb" --cs-offsets "$cso" \
-    --uwb-offsets "$uwo" ${EXTRA[@]+"${EXTRA[@]}"} | tee "$out/log_$mode.txt" | tail -2
+    --uwb-offsets "$uwo" --heading-offset "$HEAD_OFF" ${EXTRA[@]+"${EXTRA[@]}"} | tee "$out/log_$mode.txt" | tail -2
   PLOT+=("$f:$mode:$tho")
 done
 
