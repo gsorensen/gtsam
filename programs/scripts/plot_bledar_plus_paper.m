@@ -20,6 +20,16 @@
 %   figures/bledar_plus_f<F>_err_all.pdf   the same, all cases of the flight
 %                                          in one figure (double column)
 %   tables/bledar_plus_rmse_rtk.tex        RMSE after the handover
+% Online calibration of the CS reflectors (flight 4, results/f4_bcn):
+%   figures/bledar_plus_f4_bcn_err.pdf     error and +-3 sigma: estimated
+%                                          vs surveyed reflectors (double)
+%   figures/bledar_plus_f4_bcn_pos.pdf     reflector position error and
+%                                          +-3 sigma over time (double)
+%   figures/bledar_plus_f4_bcn_plan.pdf    plan view: survey, start and
+%                                          final estimate (single column)
+%   tables/bledar_plus_bcn_pos.tex         reflector error at the handover
+%                                          and at the end
+%   tables/bledar_plus_bcn_rmse.tex        navigation RMSE of the three runs
 %
 % Input: <root>/data/f<F>/*.csv (export_t9_estimation.m) and
 % <root>/results/f<F>/est_<mode>.csv (run_bledar_plus.sh).
@@ -137,31 +147,7 @@ rmse = nan(numel(cases), 8);                       % N E D hor 3D roll pitch yaw
 for ci = 1:numel(cases)
     c = cases(ci); S = D.(sprintf('f%d', c.f));
     E = readtable(fullfile(root, 'results', sprintf('f%d', c.f), sprintf('est_%s.csv', c.mode)));
-    te = E.time; eul = [E.roll E.pitch E.yaw];
-
-    % Position at the GNSS antenna, at the RTK times
-    pa = [E.pn E.pe E.pd] + rotate_zyx(eul, l_rear);
-    m = S.rtk_t >= te(1) & S.rtk_t <= te(end);
-    tp = S.rtk_t(m);
-    ep = interp1(te, pa, tp) - S.rtk_p(m, :);
-    sp = interp1(te, [E.s_pn E.s_pe E.s_pd], tp);
-
-    % Roll, pitch against DUNE at the estimate times
-    dn = S.dune; ma = te >= dn.time(1) & te <= dn.time(end);
-    ta = te(ma);
-    era = rad2deg(wrapToPi(eul(ma, 1:2) - interp1(dn.time, [dn.roll dn.pitch], ta)));
-    sra = rad2deg([E.s_roll(ma) E.s_pitch(ma)]);
-
-    % Yaw: heading of R_nb b against the RTK heading
-    bn = rotate_zyx(eul, b_head);
-    he = unwrap(atan2(bn(:,2), bn(:,1)));
-    mh = S.head_t >= te(1) & S.head_t <= te(end);
-    th = S.head_t(mh);
-    ey = rad2deg(wrapToPi(interp1(te, he, th) - S.head(mh)));
-    sy = rad2deg(interp1(te, E.s_yaw, th));
-
-    T = {tp, tp, tp, ta, ta, th}; Ev = {ep(:,1), ep(:,2), ep(:,3), era(:,1), era(:,2), ey};
-    Sv = {sp(:,1), sp(:,2), sp(:,3), sra(:,1), sra(:,2), sy};
+    [T, Ev, Sv, rmse(ci, :)] = case_errors(E, S, c.tho, l_rear, b_head);
     R(ci) = struct('T', {T}, 'E', {Ev}, 'S', {Sv});  %#ok<SAGROW>
 
     fig = figure('Units', 'inches', 'Position', [1 1 W2 3.4], 'Color', 'w');
@@ -183,12 +169,6 @@ for ci = 1:numel(cases)
     exportgraphics(fig, fullfile(fig_dir, sprintf('bledar_plus_f%d_%s_err.pdf', c.f, c.mode)), ...
                    'ContentType', 'vector');
 
-    % RMSE after the handover
-    q = tp >= c.tho; r3 = @(x) sqrt(mean(x.^2, 'omitnan'));
-    rmse(ci, 1:3) = [r3(ep(q,1)) r3(ep(q,2)) r3(ep(q,3))];
-    rmse(ci, 4) = r3(vecnorm(ep(q,1:2), 2, 2)); rmse(ci, 5) = r3(vecnorm(ep(q,:), 2, 2));
-    q = ta >= c.tho; rmse(ci, 6:7) = [r3(era(q,1)) r3(era(q,2))];
-    rmse(ci, 8) = r3(ey(th >= c.tho));
     fprintf('F%d %-4s RMSE: N %.2f E %.2f D %.2f hor %.2f 3D %.2f m, roll %.2f pitch %.2f yaw %.2f deg\n', ...
             c.f, c.mode, rmse(ci, :));
 end
@@ -252,7 +232,163 @@ fprintf(fid, ['\\parbox{\\wd\\rmsebox}{\\footnotesize Position and yaw against R
 fclose(fid);
 fprintf('Wrote figures to %s and the table to %s\n', fig_dir, tab_dir);
 
+%% Online calibration of the CS reflectors (flight 4)
+% Runs of run_bledar_plus.sh in results/f4_bcn/{est,fix0,fixcal}: GNSS until
+% take-off + 60 s, then CS only. est: reflector positions estimated, offsets
+% 0. fix0: surveyed reflectors, offsets 0. fixcal: surveyed reflectors,
+% calibrated offsets (in-sample).
+bdir = fullfile(root, 'results', 'f4_bcn');
+if isfolder(fullfile(bdir, 'est'))
+    S = D.f4; tho_b = 346.06;
+    anchor_of_link = [4 3 5 2 1];                  % Rl is at UWB anchor anchor_of_link(l)
+    % run, table name, colour, legend name
+    runs = {'est', 'Estimated reflectors, offsets 0', colour_palette(2,:), 'Estimated';
+            'fix0', 'Surveyed reflectors, offsets 0', colour_palette(5,:), 'Surveyed, offsets 0';
+            'fixcal', 'Surveyed reflectors, calibrated offsets', colour_palette(8,:), 'Surveyed, calibrated'};
+    Rb = struct(); rm_b = nan(3, 8);
+    for i = 1:3
+        E = readtable(fullfile(bdir, runs{i,1}, 'est_cs.csv'));
+        [Rb(i).T, Rb(i).E, Rb(i).S, rm_b(i,:)] = case_errors(E, S, tho_b, l_rear, b_head);
+        fprintf('F4 reflector calibration %-6s RMSE: 3D %.2f m, yaw %.2f deg\n', runs{i,1}, rm_b(i,5), rm_b(i,8));
+    end
+
+    % Navigation error of the three runs
+    fig = figure('Units', 'inches', 'Position', [1 1 W2 3.6], 'Color', 'w');
+    tl = tiledlayout(fig, 2, 3, 'TileSpacing', 'compact', 'Padding', 'compact');
+    for k = 1:6
+        ax = nexttile(tl); hold(ax, 'on'); grid(ax, 'on'); box(ax, 'on');
+        hb = gobjects(0); he = gobjects(0); lim = 0;
+        for i = 1:3
+            t = Rb(i).T{k} - S.t_takeoff; s = 3 * Rb(i).S{k}; ok = isfinite(s);
+            hb(end+1) = fill(ax, [t(ok); flipud(t(ok))], [s(ok); -flipud(s(ok))], runs{i,3}, ...
+                 'FaceAlpha', 0.2, 'EdgeColor', 'none', 'DisplayName', [runs{i,4} ' $\pm 3\sigma$']); %#ok<SAGROW>
+        end
+        for i = 1:3
+            t = Rb(i).T{k} - S.t_takeoff; e = Rb(i).E{k}; s = 3 * Rb(i).S{k};
+            he(end+1) = plot(ax, t, e, '-', 'Color', runs{i,3}, 'LineWidth', 0.6, 'DisplayName', runs{i,4}); %#ok<SAGROW>
+            post = Rb(i).T{k} >= tho_b;
+            lim = max(lim, prctile(abs([e(post); s(post)]), 99.5));
+        end
+        xline(ax, tho_b - S.t_takeoff, 'k:', 'LineWidth', 0.6, 'HandleVisibility', 'off');
+        if isfinite(lim) && lim > 0; ylim(ax, 1.2 * [-lim lim]); end
+        xlim(ax, [Rb(1).T{k}(1) Rb(1).T{k}(end)] - S.t_takeoff); ylabel(ax, lbl{k});
+        if k > 3; xlabel(ax, 'Time since take-off [s]'); end
+        if k == 1; h_leg = [he hb]; end
+    end
+    lg = legend(nexttile(tl, 1), h_leg, 'Orientation', 'horizontal', 'NumColumns', 3, 'FontSize', 7);
+    lg.Layout.Tile = 'north';
+    exportgraphics(fig, fullfile(fig_dir, 'bledar_plus_f4_bcn_err.pdf'), 'ContentType', 'vector');
+
+    % Reflector position error and +-3 sigma over time
+    B = readtable(fullfile(bdir, 'est', 'beacons_cs.csv'));
+    fig = figure('Units', 'inches', 'Position', [1 1 W2 2.4], 'Color', 'w');
+    tl = tiledlayout(fig, 1, 3, 'TileSpacing', 'compact', 'Padding', 'compact');
+    ax_lbl = {'$\delta N$ [m]', '$\delta E$ [m]', '$\delta D$ [m]'};
+    cols = {'n', 'e', 'd'}; scol = {'s_n', 's_e', 's_d'};
+    for k = 1:3
+        ax = nexttile(tl); hold(ax, 'on'); grid(ax, 'on'); box(ax, 'on');
+        hl = gobjects(0);
+        for l = 1:5
+            b = B(B.link == l, :); t = b.time - S.t_takeoff;
+            e = b.(cols{k}) - S.anchors(anchor_of_link(l), k); s = 3 * b.(scol{k});
+            fill(ax, [t; flipud(t)], [e + s; flipud(e - s)], colour_palette(l,:), ...
+                 'FaceAlpha', 0.12, 'EdgeColor', 'none', 'HandleVisibility', 'off');
+            hl(end+1) = plot(ax, t, e, '-', 'Color', colour_palette(l,:), 'LineWidth', 0.8, ...
+                 'DisplayName', sprintf('R%d', l)); %#ok<SAGROW>
+        end
+        yline(ax, 0, 'k-', 'LineWidth', 0.4, 'HandleVisibility', 'off');
+        ylabel(ax, ax_lbl{k}); xlabel(ax, 'Time since take-off [s]');
+        xlim(ax, [tho_b - S.t_takeoff, max(B.time) - S.t_takeoff]);
+        if k == 1; h_leg = hl; end
+    end
+    lg = legend(nexttile(tl, 1), h_leg, 'Orientation', 'horizontal', 'FontSize', 7);
+    lg.Layout.Tile = 'north';
+    exportgraphics(fig, fullfile(fig_dir, 'bledar_plus_f4_bcn_pos.pdf'), 'ContentType', 'vector');
+
+    % Plan view: survey, start (handover) and final estimate with 3-sigma
+    fig = figure('Units', 'inches', 'Position', [1 1 W1 3.2], 'Color', 'w');
+    ax = axes(fig); hold(ax, 'on'); grid(ax, 'on'); box(ax, 'on'); axis(ax, 'equal');
+    m = S.rtk_t >= 236;
+    plot(ax, S.rtk_p(m,2), S.rtk_p(m,1), '-', 'Color', [0.75 0.75 0.75], 'LineWidth', 0.4, 'DisplayName', 'RTK track');
+    ph = gobjects(3, 1); tab = nan(5, 9);
+    for l = 1:5
+        b = B(B.link == l, :); tru = S.anchors(anchor_of_link(l), :); c = colour_palette(l,:);
+        p0 = [b.n(1) b.e(1) b.d(1)]; p1 = [b.n(end) b.e(end) b.d(end)];
+        s1 = 3 * [b.s_n(end) b.s_e(end)];
+        a = linspace(0, 2*pi, 60);
+        plot(ax, p1(2) + s1(2)*cos(a), p1(1) + s1(1)*sin(a), '-', 'Color', c, 'LineWidth', 0.5, 'HandleVisibility', 'off');
+        plot(ax, [tru(2) p0(2) p1(2)], [tru(1) p0(1) p1(1)], ':', 'Color', c, 'HandleVisibility', 'off');
+        ph(1) = plot(ax, tru(2), tru(1), 'o', 'Color', c, 'MarkerSize', 6, 'LineWidth', 1.2, 'DisplayName', 'Survey');
+        ph(2) = plot(ax, p0(2), p0(1), 'x', 'Color', c, 'MarkerSize', 6, 'LineWidth', 1.2, 'DisplayName', 'At handover');
+        ph(3) = plot(ax, p1(2), p1(1), '.', 'Color', c, 'MarkerSize', 14, 'DisplayName', 'Final ($3\sigma$)');
+        text(ax, tru(2) + 2, tru(1) + 2, sprintf('R%d', l), 'Color', c, 'FontSize', 7);
+        tab(l, :) = [p0 - tru, norm(p0 - tru), p1 - tru, norm(p1 - tru), ...
+                     3 * norm([b.s_n(end) b.s_e(end) b.s_d(end)])];
+    end
+    xlabel(ax, 'East [m]'); ylabel(ax, 'North [m]');
+    legend(ax, ph, 'Location', 'southoutside', 'NumColumns', 3, 'FontSize', 6);
+    exportgraphics(fig, fullfile(fig_dir, 'bledar_plus_f4_bcn_plan.pdf'), 'ContentType', 'vector');
+
+    % Table: reflector error at the handover and at the end
+    fid = fopen(fullfile(tab_dir, 'bledar_plus_bcn_pos.tex'), 'w');
+    fprintf(fid, '%% Reflector position error (estimate - survey) [m]. Made by plot_bledar_plus_paper.m\n');
+    fprintf(fid, '\\begin{tabular}{lrrrrrrrrr}\n\\toprule\n');
+    fprintf(fid, ' & \\multicolumn{4}{c}{At the handover} & \\multicolumn{5}{c}{At the end} \\\\\n');
+    fprintf(fid, '\\cmidrule(lr){2-5}\\cmidrule(lr){6-10}\n');
+    fprintf(fid, 'Reflector & N & E & D & $|e|$ & N & E & D & $|e|$ & $3\\sigma$ \\\\\n\\midrule\n');
+    for l = 1:5
+        fprintf(fid, 'R%d', l); fprintf(fid, ' & %.2f', tab(l, :)); fprintf(fid, ' \\\\\n');
+    end
+    fprintf(fid, '\\bottomrule\n\\end{tabular}\n');
+    fclose(fid);
+
+    % Table: navigation RMSE of the three runs
+    fid = fopen(fullfile(tab_dir, 'bledar_plus_bcn_rmse.tex'), 'w');
+    fprintf(fid, '%% Flight 4 CS, handover at take-off + 60 s. Made by plot_bledar_plus_paper.m\n');
+    fprintf(fid, '\\begin{tabular}{lrrrrrrrr}\n\\toprule\n');
+    fprintf(fid, ' & \\multicolumn{5}{c}{Position [m]} & \\multicolumn{3}{c}{Attitude [deg]} \\\\\n');
+    fprintf(fid, '\\cmidrule(lr){2-6}\\cmidrule(lr){7-9}\n');
+    fprintf(fid, 'Reflectors & N & E & D & Hor. & 3D & Roll & Pitch & Yaw \\\\\n\\midrule\n');
+    for i = 1:3
+        fprintf(fid, '%s', runs{i,2}); fprintf(fid, ' & %.2f', rm_b(i, :)); fprintf(fid, ' \\\\\n');
+    end
+    fprintf(fid, '\\bottomrule\n\\end{tabular}\n');
+    fclose(fid);
+end
+
 %% Local functions
+function [T, Ev, Sv, rm] = case_errors(E, S, tho, l_rear, b_head)
+    % Errors of one run (table E of est_*.csv) against the reference of
+    % flight S: position at the GNSS antenna against RTK, roll and pitch
+    % against DUNE, yaw (heading of R_nb b) against the RTK heading. T, Ev,
+    % Sv: cells of time, error and 1-sigma for pN pE pD roll pitch yaw.
+    % rm: RMSE after the handover tho (N E D hor 3D roll pitch yaw).
+    te = E.time; eul = [E.roll E.pitch E.yaw];
+    pa = [E.pn E.pe E.pd] + rotate_zyx(eul, l_rear);
+    m = S.rtk_t >= te(1) & S.rtk_t <= te(end);
+    tp = S.rtk_t(m);
+    ep = interp1(te, pa, tp) - S.rtk_p(m, :);
+    sp = interp1(te, [E.s_pn E.s_pe E.s_pd], tp);
+    dn = S.dune; ma = te >= dn.time(1) & te <= dn.time(end);
+    ta = te(ma);
+    era = rad2deg(wrapToPi(eul(ma, 1:2) - interp1(dn.time, [dn.roll dn.pitch], ta)));
+    sra = rad2deg([E.s_roll(ma) E.s_pitch(ma)]);
+    bn = rotate_zyx(eul, b_head);
+    he = unwrap(atan2(bn(:,2), bn(:,1)));
+    mh = S.head_t >= te(1) & S.head_t <= te(end);
+    th = S.head_t(mh);
+    ey = rad2deg(wrapToPi(interp1(te, he, th) - S.head(mh)));
+    sy = rad2deg(interp1(te, E.s_yaw, th));
+    T = {tp, tp, tp, ta, ta, th}; Ev = {ep(:,1), ep(:,2), ep(:,3), era(:,1), era(:,2), ey};
+    Sv = {sp(:,1), sp(:,2), sp(:,3), sra(:,1), sra(:,2), sy};
+    r3 = @(x) sqrt(mean(x.^2, 'omitnan'));
+    q = tp >= tho; rm = nan(1, 8);
+    rm(1:3) = [r3(ep(q,1)) r3(ep(q,2)) r3(ep(q,3))];
+    rm(4) = r3(vecnorm(ep(q,1:2), 2, 2)); rm(5) = r3(vecnorm(ep(q,:), 2, 2));
+    q = ta >= tho; rm(6:7) = [r3(era(q,1)) r3(era(q,2))];
+    rm(8) = r3(ey(th >= tho));
+end
+
 function v = rotate_zyx(eul, l)
     % R_nb * l for each row of eul = [roll pitch yaw] (ZYX), l a 1 x 3 vector.
     cr = cos(eul(:,1)); sr = sin(eul(:,1)); cp = cos(eul(:,2)); sp = sin(eul(:,2));

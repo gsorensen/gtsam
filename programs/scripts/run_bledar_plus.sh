@@ -74,6 +74,24 @@ for c in "${CASES[@]}"; do
   PLOT+=("$f:$mode:$tho")
 done
 
+# Online calibration of the CS reflectors (flight 4, mode cs): GNSS until
+# take-off + 60 s (346.06 s), then CS only. Three runs in results/f4_bcn:
+#   est    reflector positions estimated (--estimate-beacons), offsets 0
+#   fix0   surveyed reflector positions, offsets 0
+#   fixcal surveyed reflector positions, calibrated offsets (in-sample)
+for v in est fix0 fixcal; do
+  out="$ROOT/results/f4_bcn/$v"
+  mkdir -p "$out"
+  case $v in
+    est) X=(--estimate-beacons --cs-offsets "$Z") ;;
+    fix0) X=(--cs-offsets "$Z") ;;
+    fixcal) X=(--cs-offsets "$CSO4") ;;
+  esac
+  echo "=== Flight 4, CS reflector calibration: $v"
+  "$BIN" --data-dir "$ROOT/data/f4" --output-dir "$out" --mode cs --start 236 \
+    --handover 346.06 --end 1e12 --cs-sigma 1.27 "${X[@]}" | tee "$out/log_cs.txt" | tail -2
+done
+
 "$REPO/.venv/bin/python" "$REPO/programs/scripts/plot_bledar_plus.py" \
   "$ROOT/results" "$ROOT/data" "$ROOT/paper" "$(IFS=,; echo "${PLOT[*]}")" |
   tee "$ROOT/results/summary.txt"
