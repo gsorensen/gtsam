@@ -189,7 +189,7 @@ for ci = 1:numel(cases)
             c.f, c.mode, rmse(ci, :));
 end
 
-%% Figure: all cases of one flight, error and +-3 sigma (lines)
+%% Figure: all cases of one flight, error and +-3 sigma (shaded, colour of the case)
 mode_col = containers.Map({'dfcs', 'cs', 'uwb'}, {colour_palette(1,:), colour_palette(3,:), colour_palette(6,:)});
 for f = unique([cases.f])
     cf = find([cases.f] == f); S = D.(sprintf('f%d', f)); tho = cases(cf(1)).tho;
@@ -198,23 +198,29 @@ for f = unique([cases.f])
     for k = 1:6
         ax = nexttile(tl); hold(ax, 'on'); grid(ax, 'on'); box(ax, 'on');
         lim = 0; tl0 = inf; tl1 = -inf;
+        hb = gobjects(0); he = gobjects(0);
+        for ci = cf                                % bands first, errors on top
+            t = R(ci).T{k} - S.t_takeoff; s = 3 * R(ci).S{k};
+            ok = isfinite(s); t = t(ok); s = s(ok);
+            hb(end+1) = fill(ax, [t; flipud(t)], [s; -flipud(s)], mode_col(cases(ci).mode), ...
+                 'FaceAlpha', 0.2, 'EdgeColor', 'none', ...
+                 'DisplayName', [mode_name(cases(ci).mode) ' $\pm 3\sigma$']); %#ok<SAGROW>
+        end
         for ci = cf
             t = R(ci).T{k} - S.t_takeoff; e = R(ci).E{k}; s = 3 * R(ci).S{k};
-            col = mode_col(cases(ci).mode); nm = mode_name(cases(ci).mode);
-            plot(ax, t, e, '-', 'Color', col, 'LineWidth', 0.6, 'DisplayName', nm);
-            plot(ax, t, s, '--', 'Color', col, 'LineWidth', 0.6, 'HandleVisibility', 'off');
-            plot(ax, t, -s, '--', 'Color', col, 'LineWidth', 0.6, 'HandleVisibility', 'off');
+            he(end+1) = plot(ax, t, e, '-', 'Color', mode_col(cases(ci).mode), 'LineWidth', 0.6, ...
+                 'DisplayName', mode_name(cases(ci).mode)); %#ok<SAGROW>
             post = R(ci).T{k} >= tho;
             lim = max(lim, prctile(abs([e(post); s(post)]), 99.5));
             tl0 = min(tl0, t(1)); tl1 = max(tl1, t(end));
         end
         xline(ax, tho - S.t_takeoff, 'k:', 'LineWidth', 0.6, 'HandleVisibility', 'off');
-        plot(ax, nan, nan, 'k--', 'LineWidth', 0.6, 'DisplayName', '$\pm 3\sigma$');
+        if k == 1; h_leg = [he hb]; end
         if isfinite(lim) && lim > 0; ylim(ax, 1.2 * [-lim lim]); end
         xlim(ax, [tl0 tl1]); ylabel(ax, lbl{k});
         if k > 3; xlabel(ax, 'Time since take-off [s]'); end
     end
-    lg = legend(nexttile(tl, 1), 'NumColumns', numel(cf) + 1, 'FontSize', 7);
+    lg = legend(nexttile(tl, 1), h_leg, 'Orientation', 'horizontal', 'NumColumns', numel(cf), 'FontSize', 7);
     lg.Layout.Tile = 'north';
     exportgraphics(fig, fullfile(fig_dir, sprintf('bledar_plus_f%d_err_all.pdf', f)), 'ContentType', 'vector');
 end
