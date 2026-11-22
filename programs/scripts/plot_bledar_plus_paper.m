@@ -13,7 +13,7 @@
 % Output (<root>/paper):
 %   figures/bledar_plus_locators.pdf       locators and RTK track, F2 and F4
 %                                          (single column)
-%   figures/bledar_plus_dop.pdf            HDOP and VDOP, F2 and F4 (single
+%   figures/bledar_plus_dop.pdf            HDOP and VDOP, F2, F4, F5 (single
 %                                          column)
 %   figures/bledar_plus_f<G>_<mode>_err.pdf  error and +-3 sigma, position
 %                                          and attitude (double column)
@@ -75,7 +75,7 @@ mode_name = containers.Map({'dfcs', 'dfbaro', 'cs', 'uwb'}, ...
                            {'DF+CS', 'DF+baro', 'CS multilateration', 'UWB multilateration'});
 case_name = @(c) [mode_name(c.mode), repmat(' (R1)', 1, strcmp(c.grp, '4l') && strcmp(c.mode, 'dfcs'))];
 % DOP sigmas (RTK residual robust std, as run_bledar_plus.sh): az, el [deg], CS [m]
-dop_sig = containers.Map({2, 4}, {[0.93 0.92 1.27], [2.91 1.30 1.27]});
+dop_sig = containers.Map({2, 4, 5}, {[0.93 0.92 1.27], [2.91 1.30 1.27], [2.55 1.05 1.30]});
 
 %% Data of each flight
 D = struct();
@@ -118,9 +118,9 @@ exportgraphics(fig, fullfile(fig_dir, 'bledar_plus_locators.pdf'), 'ContentType'
 % d az/dp, d el/dp in the radio frame, weighted with
 % W = diag(1, (s_cs/s_az)^2, (s_cs/s_el)^2), so that DOP * s_cs is the
 % position std of one epoch. As plot_bledar_plus_dop.py.
-fig = figure('Units', 'inches', 'Position', [1 1 W1 4.2], 'Color', 'w');
-tl = tiledlayout(fig, 2, 1, 'TileSpacing', 'compact', 'Padding', 'compact');
-for f = [2 4]
+fig = figure('Units', 'inches', 'Position', [1 1 W1 6.0], 'Color', 'w');
+tl = tiledlayout(fig, 3, 1, 'TileSpacing', 'compact', 'Padding', 'compact');
+for f = [2 4 5]
     S = D.(sprintf('f%d', f)); c = cases(find([cases.f] == f, 1, 'last'));
     sg = dop_sig(f); s_az = deg2rad(sg(1)); s_el = deg2rad(sg(2)); s_cs = sg(3);
     Wd = diag([1, (s_cs / s_az)^2, (s_cs / s_el)^2]);
@@ -142,7 +142,7 @@ for f = [2 4]
     plot(ax, t, ddc(:,1), '--', 'Color', colour_palette(3,:), 'DisplayName', 'HDOP DF+CS');
     plot(ax, t, ddc(:,2), '--', 'Color', colour_palette(6,:), 'DisplayName', 'VDOP DF+CS');
     xlim(ax, t([1 end])); ylabel(ax, 'DOP'); title(ax, sprintf('Flight %d', f));
-    if f == 4; xlabel(ax, 'Time since take-off [s]'); end
+    if f == 5; xlabel(ax, 'Time since take-off [s]'); end
     if f == 2; legend(ax, 'Location', 'northoutside', 'NumColumns', 2, 'FontSize', 6); end
 end
 exportgraphics(fig, fullfile(fig_dir, 'bledar_plus_dop.pdf'), 'ContentType', 'vector');

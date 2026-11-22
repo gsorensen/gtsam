@@ -116,9 +116,10 @@ done
   tee "$ROOT/results/summary.txt"
 
 # DOP along the RTK trajectory, with the RTK residual sigmas of each flight
-# (flight 2 uses the flight 4 CS sigma: its own CS is not usable).
+# (flight 2 uses the flight 4 CS sigma: its own CS is not usable). Flight 5
+# climbs to about 360 m at 600-860 s.
 "$REPO/.venv/bin/python" "$REPO/programs/scripts/plot_bledar_plus_dop.py" \
-  "$ROOT/data" "$ROOT/paper" 2:1043:1193:1700:0.93:0.92:1.27,4:236:286:1160:2.91:1.30:1.27 |
+  "$ROOT/data" "$ROOT/paper" 2:1043:1193:1700:0.93:0.92:1.27,4:236:286:1160:2.91:1.30:1.27,5:107.19:157.19:1300:2.55:1.05:1.30 |
   tee -a "$ROOT/results/summary.txt"
 
 # Paper figures and RMSE table against the RTK reference (MATLAB).
