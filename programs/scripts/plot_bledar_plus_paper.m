@@ -16,6 +16,8 @@
 %                                          column)
 %   figures/bledar_plus_f<F>_<mode>_err.pdf  error and +-3 sigma, position
 %                                          and attitude (double column)
+%   figures/bledar_plus_f<F>_err_all.pdf   the same, all cases of the flight
+%                                          in one figure (double column)
 %   tables/bledar_plus_rmse_rtk.tex        RMSE after the handover
 %
 % Input: <root>/data/f<F>/*.csv (export_t9_estimation.m) and
@@ -156,6 +158,7 @@ for ci = 1:numel(cases)
 
     T = {tp, tp, tp, ta, ta, th}; Ev = {ep(:,1), ep(:,2), ep(:,3), era(:,1), era(:,2), ey};
     Sv = {sp(:,1), sp(:,2), sp(:,3), sra(:,1), sra(:,2), sy};
+    R(ci) = struct('T', {T}, 'E', {Ev}, 'S', {Sv});  %#ok<SAGROW>
 
     fig = figure('Units', 'inches', 'Position', [1 1 W2 3.4], 'Color', 'w');
     tl = tiledlayout(fig, 2, 3, 'TileSpacing', 'compact', 'Padding', 'compact');
@@ -184,6 +187,36 @@ for ci = 1:numel(cases)
     rmse(ci, 8) = r3(ey(th >= c.tho));
     fprintf('F%d %-4s RMSE: N %.2f E %.2f D %.2f hor %.2f 3D %.2f m, roll %.2f pitch %.2f yaw %.2f deg\n', ...
             c.f, c.mode, rmse(ci, :));
+end
+
+%% Figure: all cases of one flight, error and +-3 sigma (lines)
+mode_col = containers.Map({'dfcs', 'cs', 'uwb'}, {colour_palette(1,:), colour_palette(3,:), colour_palette(6,:)});
+for f = unique([cases.f])
+    cf = find([cases.f] == f); S = D.(sprintf('f%d', f)); tho = cases(cf(1)).tho;
+    fig = figure('Units', 'inches', 'Position', [1 1 W2 3.6], 'Color', 'w');
+    tl = tiledlayout(fig, 2, 3, 'TileSpacing', 'compact', 'Padding', 'compact');
+    for k = 1:6
+        ax = nexttile(tl); hold(ax, 'on'); grid(ax, 'on'); box(ax, 'on');
+        lim = 0; tl0 = inf; tl1 = -inf;
+        for ci = cf
+            t = R(ci).T{k} - S.t_takeoff; e = R(ci).E{k}; s = 3 * R(ci).S{k};
+            col = mode_col(cases(ci).mode); nm = mode_name(cases(ci).mode);
+            plot(ax, t, e, '-', 'Color', col, 'LineWidth', 0.6, 'DisplayName', nm);
+            plot(ax, t, s, '--', 'Color', col, 'LineWidth', 0.6, 'HandleVisibility', 'off');
+            plot(ax, t, -s, '--', 'Color', col, 'LineWidth', 0.6, 'HandleVisibility', 'off');
+            post = R(ci).T{k} >= tho;
+            lim = max(lim, prctile(abs([e(post); s(post)]), 99.5));
+            tl0 = min(tl0, t(1)); tl1 = max(tl1, t(end));
+        end
+        xline(ax, tho - S.t_takeoff, 'k:', 'LineWidth', 0.6, 'HandleVisibility', 'off');
+        plot(ax, nan, nan, 'k--', 'LineWidth', 0.6, 'DisplayName', '$\pm 3\sigma$');
+        if isfinite(lim) && lim > 0; ylim(ax, 1.2 * [-lim lim]); end
+        xlim(ax, [tl0 tl1]); ylabel(ax, lbl{k});
+        if k > 3; xlabel(ax, 'Time since take-off [s]'); end
+    end
+    lg = legend(nexttile(tl, 1), 'NumColumns', numel(cf) + 1, 'FontSize', 7);
+    lg.Layout.Tile = 'north';
+    exportgraphics(fig, fullfile(fig_dir, sprintf('bledar_plus_f%d_err_all.pdf', f)), 'ContentType', 'vector');
 end
 
 %% RMSE table (LaTeX, booktabs)
