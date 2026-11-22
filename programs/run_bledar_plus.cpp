@@ -136,6 +136,9 @@ struct Options {
   double heading_offset_deg = 0.0;
   // --estimate-beacons: CS reflector positions as states (mode cs).
   bool estimate_beacons = false;
+  // --dfcs-link l: dfcs mode uses the CS range to reflector Rl (default 5,
+  // R5 at the ground station). The DF stays at the ground station.
+  int dfcs_link = 5;
   // --range-tiers r1,r2,k1,k2,k3: DF azimuth/elevation and CS sigmas are
   // multiplied by k1 (range < r1), k2 (r1..r2) or k3 (>= r2). Range: from
   // the last estimate to the ground station (DF, CS R5 in dfcs) or to the
@@ -167,6 +170,7 @@ static void print_usage(const char* prog) {
       << "  --baro-sigma <m>          barometer height sigma (default 1)\n"
       << "  --no-heading              no dual-antenna heading factor\n"
       << "  --estimate-beacons        cs mode: reflector positions as states\n"
+      << "  --dfcs-link <l>           dfcs mode: CS reflector Rl (default 5)\n"
       << "  --heading-offset <deg>    subtracted from the heading (default 0)\n"
       << "  --range-tiers <r1,r2,k1,k2,k3>  DF/CS sigma x k by range tier\n"
       << "  --gm-c <c>                Geman-McClure constant (default 1)\n"
@@ -217,6 +221,7 @@ static bool parse_args(int argc, char** argv, Options& o) {
     else if (a == "--cs-raw") o.cs_raw = true;
     else if (a == "--no-heading") o.no_heading = true;
     else if (a == "--estimate-beacons") o.estimate_beacons = true;
+    else if (a == "--dfcs-link") o.dfcs_link = std::stoi(val());
     else if (a == "--heading-offset") o.heading_offset_deg = std::stod(val());
     else if (a == "--range-tiers") {
       std::stringstream ss(val());
@@ -813,18 +818,24 @@ int main(int argc, char** argv) {
         meas_plain.add(El(key, nb, z, d.t_rn, d.R_rn));
       } else if (gate_cs && e.src == Src::Cs &&
                  (opts.mode == Mode::Cs ||
-                  (opts.mode == Mode::DfCs && e.ch == 5))) {
+                  (opts.mode == Mode::DfCs && e.ch == opts.dfcs_link))) {
         // Alias and gate at the keyframe, after the prediction.
         static const int anchor_of_link[6] = {0, 4, 3, 5, 2, 1};
-        pending_cs.push_back({z, opts.mode == Mode::DfCs
+        pending_cs.push_back({z, opts.mode == Mode::DfCs && e.ch == 5
                                      ? d.t_rn
                                      : d.anchors[anchor_of_link[e.ch] - 1],
                               e.ch, e.z(1) > 0.5});
         continue;
-      } else if (opts.mode == Mode::DfCs && e.src == Src::Cs && e.ch == 5) {
+      } else if (opts.mode == Mode::DfCs && e.src == Src::Cs &&
+                 e.ch == opts.dfcs_link) {
+        // Reflector Rl is at UWB anchor a with cs_link_for_anchor = [5 4 2 1 3];
+        // R5 is the ground station (t_rn).
+        static const int anchor_of_link[6] = {0, 4, 3, 5, 2, 1};
+        const gtsam::Point3 pl =
+            e.ch == 5 ? d.t_rn : d.anchors[anchor_of_link[e.ch] - 1];
         const auto nb = sigma1(opts.cs_sigma * k_gs);
-        meas.add(Rg(key, robust(nb), z, d.t_rn, d.R_rn));
-        meas_plain.add(Rg(key, nb, z, d.t_rn, d.R_rn));
+        meas.add(Rg(key, robust(nb), z, pl, d.R_rn));
+        meas_plain.add(Rg(key, nb, z, pl, d.R_rn));
       } else if (est_bcn && e.src == Src::Cs) {
         if (!bcn_have[e.ch]) continue;
         using RgL = gtsam::RangeFactor<gtsam::Pose3, gtsam::Point3>;

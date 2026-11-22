@@ -3,10 +3,14 @@
 #
 # Cases (times are drone Sentiboard TOV [s]):
 #   Flight 2: start 10 s before take-off (1053.4 s), 150 s GNSS, handover at
-#             1193 s, end 1700 s. DF+CS against DUNE.
-#   Flight 4: start 50 s before take-off (286.1 s), handover at take-off, to
-#             the end of the log. DF+CS, CS multilateration and UWB
-#             multilateration against DUNE.
+#             1193 s, end 1700 s. DF+CS and DF+baro.
+#   Flight 4: start 50 s before take-off (286.1 s), handover at take-off.
+#             Group 4s to the end of the R5 CS (561 s), group 4l to the end
+#             of the log (DF+CS with R1). DF+CS, CS and UWB multilateration.
+#   Flight 5: IPT CS. Start 50 s before take-off (157.2 s), handover at
+#             take-off, to the end of the log. DF+CS, CS and UWB
+#             multilateration.
+#   Flight 4 CS reflector calibration (results/f4_bcn), see below.
 #
 # Input:  $ROOT/data/f<F>/*.csv (export_t9_estimation.m in parnav-scripts;
 #         run with -e to make them first).
@@ -50,28 +54,43 @@ cmake --build "$REPO/_build" --target run_bledar_plus -j8
 #   flight 2 DF+baro and DF+CS depend strongly on small changes.
 CSO4=2.663,2.582,2.010,2.139,3.624   # CS R1..R5 [m]
 UWO4=1.465,1.253,1.576,1.534,1.241   # UWB anchors 1..5 [m]
+# Flight 5 (IPT, Bayesian CS): CS 1.30 m, UWB 0.29 m, offsets as flight 4
+# (median residual against the flight 5 RTK, in-sample).
+CSO5=2.905,2.996,2.075,2.190,3.768
+UWO5=1.429,1.299,1.662,1.565,1.283
 Z=0,0,0,0,0
-# flight mode start handover end az_deg el_deg cs uwb cs_offsets uwb_offsets
-# extra (options joined with +, - for none)
+# group flight mode start handover end az_deg el_deg cs uwb cs_offsets
+# uwb_offsets extra (options joined with +, - for none). Results go to
+# results/f<group>. Flight 4 groups:
+#   4s  until the R5 CS (ground station) stops at 560.7 s: DF+CS with R5,
+#       CS and UWB multilateration over the same window;
+#   4l  full flight: DF+CS with R1 (the reflector with the most CS data,
+#       --dfcs-link 1), CS and UWB multilateration.
 CASES=(
-  "2 dfcs 1043 1193 1700 5 5 3.0 0.24 0,0,0,0,2.57 $Z --cs-raw+--cs-gate+6.63"
-  "2 dfbaro 1043 1193 1700 5 5 3.0 0.24 $Z $Z --baro-sigma+1"
-  "4 dfcs 236 286 1e12 5 5 1.27 0.24 $CSO4 $UWO4 -"
-  "4 cs 236 286 1e12 5 5 1.27 0.24 $CSO4 $UWO4 -"
-  "4 uwb 236 286 1e12 5 5 1.27 0.24 $CSO4 $UWO4 -"
+  "2 2 dfcs 1043 1193 1700 5 5 3.0 0.24 0,0,0,0,2.57 $Z --cs-raw+--cs-gate+6.63"
+  "2 2 dfbaro 1043 1193 1700 5 5 3.0 0.24 $Z $Z --baro-sigma+1"
+  "4s 4 dfcs 236 286 561 5 5 1.27 0.24 $CSO4 $UWO4 -"
+  "4s 4 cs 236 286 561 5 5 1.27 0.24 $CSO4 $UWO4 -"
+  "4s 4 uwb 236 286 561 5 5 1.27 0.24 $CSO4 $UWO4 -"
+  "4l 4 dfcs 236 286 1e12 5 5 1.27 0.24 $CSO4 $UWO4 --dfcs-link+1"
+  "4l 4 cs 236 286 1e12 5 5 1.27 0.24 $CSO4 $UWO4 -"
+  "4l 4 uwb 236 286 1e12 5 5 1.27 0.24 $CSO4 $UWO4 -"
+  "5 5 dfcs 107.19 157.19 1e12 5 5 1.30 0.29 $CSO5 $UWO5 -"
+  "5 5 cs 107.19 157.19 1e12 5 5 1.30 0.29 $CSO5 $UWO5 -"
+  "5 5 uwb 107.19 157.19 1e12 5 5 1.30 0.29 $CSO5 $UWO5 -"
 )
 PLOT=()
 for c in "${CASES[@]}"; do
-  read -r f mode t0 tho t1 saz sel scs suwb cso uwo extra <<<"$c"
+  read -r grp f mode t0 tho t1 saz sel scs suwb cso uwo extra <<<"$c"
   EXTRA=(); [[ "$extra" = - ]] || read -r -a EXTRA <<<"${extra//+/ }"
-  out="$ROOT/results/f$f"
+  out="$ROOT/results/f$grp"
   mkdir -p "$out"
-  echo "=== Flight $f, $mode"
+  echo "=== Group $grp (flight $f), $mode"
   "$BIN" --data-dir "$ROOT/data/f$f" --output-dir "$out" --mode "$mode" \
     --start "$t0" --handover "$tho" --end "$t1" --df-az-sigma "$saz" \
     --df-el-sigma "$sel" --cs-sigma "$scs" --uwb-sigma "$suwb" --cs-offsets "$cso" \
     --uwb-offsets "$uwo" ${EXTRA[@]+"${EXTRA[@]}"} | tee "$out/log_$mode.txt" | tail -2
-  PLOT+=("$f:$mode:$tho")
+  PLOT+=("$grp:$mode:$tho")
 done
 
 # Online calibration of the CS reflectors (flight 4, mode cs): GNSS until

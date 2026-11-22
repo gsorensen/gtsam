@@ -12,8 +12,10 @@ and for all cases:
   bledar_plus_rmse_table.tex          RMSE after the handover against DUNE
 
 Usage: plot_bledar_plus.py <results root> <data root> <paper dir> <cases>
-  cases: comma-separated F:mode:handover, e.g. 2:dfcs:1193,4:cs:286
-  results root/f<F>/est_<mode>.csv, nis_<mode>.csv; data root/f<F>/dune.csv
+  cases: comma-separated G:mode:handover, e.g. 2:dfcs:1193,4s:cs:286
+  G is the case group: results root/f<G>/est_<mode>.csv, nis_<mode>.csv;
+  the flight is the number in G (data root/f<flight>/dune.csv). Groups:
+  4s = flight 4 until the R5 CS stops, 4l = flight 4, DF+CS with R1.
   Figures go to <paper dir>/figures, the table to <paper dir>/tables.
 """
 import os
@@ -36,6 +38,7 @@ ERR = [("pn", "$p_N$ [m]"), ("pe", "$p_E$ [m]"), ("pd", "$p_D$ [m]"),
        ("vn", "$v_N$ [m/s]"), ("ve", "$v_E$ [m/s]"), ("vd", "$v_D$ [m/s]"),
        ("roll", "Roll [deg]"), ("pitch", "Pitch [deg]"), ("yaw", "Yaw [deg]")]
 ANG = {"roll", "pitch", "yaw"}
+GROUP = {"4s": "4 (to 561 s)", "4l": "4"}  # others: the flight number
 LO, HI = chi2.ppf(0.025, 1), chi2.ppf(0.975, 1)
 SRC = [("df_az", "DF azimuth"), ("df_el", "DF elevation"), ("cs", "CS range"),
        ("uwb", "UWB range"), ("baro", "Baro height")]
@@ -116,12 +119,14 @@ def main():
     for case in cases.split(","):
         f, mode, t_ho = case.split(":")
         t_ho = float(t_ho)
+        fl = "".join(ch for ch in f if ch.isdigit())
         est = pd.read_csv(f"{res}/f{f}/est_{mode}.csv")
-        dune = pd.read_csv(f"{data}/f{f}/dune.csv").rename(
+        dune = pd.read_csv(f"{data}/f{fl}/dune.csv").rename(
             columns={"n": "pn", "e": "pe", "d": "pd"})
         nis = pd.read_csv(f"{res}/f{f}/nis_{mode}.csv")
         e, est = errors(est, dune)
-        title = f"Flight {f}, {MODE[mode]} (handover at {t_ho:.0f} s)"
+        name = MODE[mode] + (" (R1)" if f == "4l" and mode == "dfcs" else "")
+        title = f"Flight {GROUP.get(f, f)}, {name} (handover at {t_ho:.0f} s)"
         plot_3sigma(e, est, t_ho, title,
                     f"{paper}/figures/bledar_plus_f{f}_{mode}_3sigma.pdf")
         summ = plot_nis(nis, title, f"{paper}/figures/bledar_plus_f{f}_{mode}_nis.pdf")
@@ -129,7 +134,7 @@ def main():
         r = {c: np.sqrt(np.mean(a[c] ** 2)) for c, _ in ERR}
         r["p3"] = np.sqrt(np.mean(a.pn ** 2 + a.pe ** 2 + a.pd ** 2))
         r["v3"] = np.sqrt(np.mean(a.vn ** 2 + a.ve ** 2 + a.vd ** 2))
-        rows.append((f, MODE[mode], r))
+        rows.append((GROUP.get(f, f), name, r))
         print(f"\n== {title}: {len(a)} rows after handover, "
               f"{a.index.size and est.time.iloc[-1] - t_ho:.0f} s")
         print("  RMSE pos N/E/D/3D [m] " + " ".join(f"{r[c]:.2f}" for c in

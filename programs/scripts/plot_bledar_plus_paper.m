@@ -15,9 +15,9 @@
 %                                          (single column)
 %   figures/bledar_plus_dop.pdf            HDOP and VDOP, F2 and F4 (single
 %                                          column)
-%   figures/bledar_plus_f<F>_<mode>_err.pdf  error and +-3 sigma, position
+%   figures/bledar_plus_f<G>_<mode>_err.pdf  error and +-3 sigma, position
 %                                          and attitude (double column)
-%   figures/bledar_plus_f<F>_err_all.pdf   the same, all cases of the flight
+%   figures/bledar_plus_f<G>_err_all.pdf   the same, all cases of group G
 %                                          in one figure (double column)
 %   tables/bledar_plus_rmse_rtk.tex        RMSE after the handover
 % Online calibration of the CS reflectors (flight 4, results/f4_bcn):
@@ -61,18 +61,25 @@ l_rear = [-0.310 0.156 -0.300]; l_front = [0.153 -0.019 -0.302];
 b_head = l_front - l_rear;
 cs_link_for_anchor = [5 4 2 1 3];
 
-% Cases, as run_bledar_plus.sh: flight, mode, start, handover, end
-cases = struct('f', {2, 2, 4, 4, 4}, 'mode', {'dfcs', 'dfbaro', 'dfcs', 'cs', 'uwb'}, ...
-               't0', {1043, 1043, 236, 236, 236}, 'tho', {1193, 1193, 286, 286, 286}, ...
-               't1', {1700, 1700, inf, inf, inf});
+% Cases, as run_bledar_plus.sh: group (results/f<grp>), flight, mode,
+% start, handover, end. Flight 4: 4s until the R5 CS stops (560.7 s), 4l the
+% full flight with DF+CS on R1.
+cases = struct('grp', {'2', '2', '4s', '4s', '4s', '4l', '4l', '4l', '5', '5', '5'}, ...
+               'f', {2, 2, 4, 4, 4, 4, 4, 4, 5, 5, 5}, ...
+               'mode', {'dfcs', 'dfbaro', 'dfcs', 'cs', 'uwb', 'dfcs', 'cs', 'uwb', 'dfcs', 'cs', 'uwb'}, ...
+               't0', {1043, 1043, 236, 236, 236, 236, 236, 236, 107.19, 107.19, 107.19}, ...
+               'tho', {1193, 1193, 286, 286, 286, 286, 286, 286, 157.19, 157.19, 157.19}, ...
+               't1', {1700, 1700, 561, 561, 561, inf, inf, inf, inf, inf, inf});
+grp_name = containers.Map({'2', '4s', '4l', '5'}, {'2', '4 (to 561 s)', '4', '5 (IPT)'});
 mode_name = containers.Map({'dfcs', 'dfbaro', 'cs', 'uwb'}, ...
                            {'DF+CS', 'DF+baro', 'CS multilateration', 'UWB multilateration'});
+case_name = @(c) [mode_name(c.mode), repmat(' (R1)', 1, strcmp(c.grp, '4l') && strcmp(c.mode, 'dfcs'))];
 % DOP sigmas (RTK residual robust std, as run_bledar_plus.sh): az, el [deg], CS [m]
 dop_sig = containers.Map({2, 4}, {[0.93 0.92 1.27], [2.91 1.30 1.27]});
 
 %% Data of each flight
 D = struct();
-for f = [2 4]
+for f = [2 4 5]
     dd = fullfile(root, 'data', sprintf('f%d', f));
     g = readtable(fullfile(dd, 'gnss.csv')); g = g(g.carr == 2, :);
     S.rtk_t = g.time; S.rtk_p = [g.n g.e g.d];
@@ -89,7 +96,7 @@ end
 fig = figure('Units', 'inches', 'Position', [1 1 W1 5.2], 'Color', 'w');
 tl = tiledlayout(fig, 2, 1, 'TileSpacing', 'compact', 'Padding', 'compact');
 for f = [2 4]
-    S = D.(sprintf('f%d', f)); c = cases(find([cases.f] == f, 1));
+    S = D.(sprintf('f%d', f)); c = cases(find([cases.f] == f, 1, 'last'));
     m = S.rtk_t >= c.t0 & S.rtk_t <= c.t1;
     ax = nexttile(tl); hold(ax, 'on'); grid(ax, 'on'); box(ax, 'on'); axis(ax, 'equal');
     plot(ax, S.rtk_p(m, 2), S.rtk_p(m, 1), '-', 'Color', colour_palette(8,:), 'LineWidth', 0.5, ...
@@ -114,7 +121,7 @@ exportgraphics(fig, fullfile(fig_dir, 'bledar_plus_locators.pdf'), 'ContentType'
 fig = figure('Units', 'inches', 'Position', [1 1 W1 4.2], 'Color', 'w');
 tl = tiledlayout(fig, 2, 1, 'TileSpacing', 'compact', 'Padding', 'compact');
 for f = [2 4]
-    S = D.(sprintf('f%d', f)); c = cases(find([cases.f] == f, 1));
+    S = D.(sprintf('f%d', f)); c = cases(find([cases.f] == f, 1, 'last'));
     sg = dop_sig(f); s_az = deg2rad(sg(1)); s_el = deg2rad(sg(2)); s_cs = sg(3);
     Wd = diag([1, (s_cs / s_az)^2, (s_cs / s_el)^2]);
     m = find(S.rtk_t >= c.tho & S.rtk_t <= c.t1);
@@ -146,7 +153,7 @@ lbl = {'$\delta p_N$ [m]', '$\delta p_E$ [m]', '$\delta p_D$ [m]', ...
 rmse = nan(numel(cases), 8);                       % N E D hor 3D roll pitch yaw
 for ci = 1:numel(cases)
     c = cases(ci); S = D.(sprintf('f%d', c.f));
-    E = readtable(fullfile(root, 'results', sprintf('f%d', c.f), sprintf('est_%s.csv', c.mode)));
+    E = readtable(fullfile(root, 'results', ['f' c.grp], sprintf('est_%s.csv', c.mode)));
     [T, Ev, Sv, rmse(ci, :)] = case_errors(E, S, c.tho, l_rear, b_head);
     R(ci) = struct('T', {T}, 'E', {Ev}, 'S', {Sv});  %#ok<SAGROW>
 
@@ -166,18 +173,18 @@ for ci = 1:numel(cases)
         if k > 3; xlabel(ax, 'Time since take-off [s]'); end
         if k == 1; legend(ax, 'Location', 'northwest', 'FontSize', 6); end
     end
-    exportgraphics(fig, fullfile(fig_dir, sprintf('bledar_plus_f%d_%s_err.pdf', c.f, c.mode)), ...
+    exportgraphics(fig, fullfile(fig_dir, sprintf('bledar_plus_f%s_%s_err.pdf', c.grp, c.mode)), ...
                    'ContentType', 'vector');
 
-    fprintf('F%d %-4s RMSE: N %.2f E %.2f D %.2f hor %.2f 3D %.2f m, roll %.2f pitch %.2f yaw %.2f deg\n', ...
-            c.f, c.mode, rmse(ci, :));
+    fprintf('F%-3s %-4s RMSE: N %.2f E %.2f D %.2f hor %.2f 3D %.2f m, roll %.2f pitch %.2f yaw %.2f deg\n', ...
+            c.grp, c.mode, rmse(ci, :));
 end
 
 %% Figure: all cases of one flight, error and +-3 sigma (shaded, colour of the case)
 mode_col = containers.Map({'dfcs', 'dfbaro', 'cs', 'uwb'}, ...
                           {colour_palette(1,:), colour_palette(4,:), colour_palette(3,:), colour_palette(6,:)});
-for f = unique([cases.f])
-    cf = find([cases.f] == f); S = D.(sprintf('f%d', f)); tho = cases(cf(1)).tho;
+for g = unique({cases.grp}, 'stable')
+    cf = find(strcmp({cases.grp}, g{1})); S = D.(sprintf('f%d', cases(cf(1)).f)); tho = cases(cf(1)).tho;
     fig = figure('Units', 'inches', 'Position', [1 1 W2 3.6], 'Color', 'w');
     tl = tiledlayout(fig, 2, 3, 'TileSpacing', 'compact', 'Padding', 'compact');
     for k = 1:6
@@ -189,12 +196,12 @@ for f = unique([cases.f])
             ok = isfinite(s); t = t(ok); s = s(ok);
             hb(end+1) = fill(ax, [t; flipud(t)], [s; -flipud(s)], mode_col(cases(ci).mode), ...
                  'FaceAlpha', 0.2, 'EdgeColor', 'none', ...
-                 'DisplayName', [mode_name(cases(ci).mode) ' $\pm 3\sigma$']); %#ok<SAGROW>
+                 'DisplayName', [case_name(cases(ci)) ' $\pm 3\sigma$']); %#ok<SAGROW>
         end
         for ci = cf
             t = R(ci).T{k} - S.t_takeoff; e = R(ci).E{k}; s = 3 * R(ci).S{k};
             he(end+1) = plot(ax, t, e, '-', 'Color', mode_col(cases(ci).mode), 'LineWidth', 0.6, ...
-                 'DisplayName', mode_name(cases(ci).mode)); %#ok<SAGROW>
+                 'DisplayName', case_name(cases(ci))); %#ok<SAGROW>
             post = R(ci).T{k} >= tho;
             lim = max(lim, prctile(abs([e(post); s(post)]), 99.5));
             tl0 = min(tl0, t(1)); tl1 = max(tl1, t(end));
@@ -207,7 +214,7 @@ for f = unique([cases.f])
     end
     lg = legend(nexttile(tl, 1), h_leg, 'Orientation', 'horizontal', 'NumColumns', numel(cf), 'FontSize', 7);
     lg.Layout.Tile = 'north';
-    exportgraphics(fig, fullfile(fig_dir, sprintf('bledar_plus_f%d_err_all.pdf', f)), 'ContentType', 'vector');
+    exportgraphics(fig, fullfile(fig_dir, ['bledar_plus_f' g{1} '_err_all.pdf']), 'ContentType', 'vector');
 end
 
 %% RMSE table (LaTeX, booktabs)
@@ -220,7 +227,8 @@ fprintf(fid, ' & & \\multicolumn{5}{c}{Position [m]} & \\multicolumn{3}{c}{Attit
 fprintf(fid, '\\cmidrule(lr){3-7}\\cmidrule(lr){8-10}\n');
 fprintf(fid, 'Flight & Aiding & N & E & D & Hor. & 3D & Roll & Pitch & Yaw \\\\\n\\midrule\n');
 for ci = 1:numel(cases)
-    fprintf(fid, '%d & %s', cases(ci).f, mode_name(cases(ci).mode));
+    if ci > 1 && ~strcmp(cases(ci).grp, cases(ci-1).grp); fprintf(fid, '\\midrule\n'); end
+    fprintf(fid, '%s & %s', grp_name(cases(ci).grp), case_name(cases(ci)));
     fprintf(fid, ' & %.2f', rmse(ci, :)); fprintf(fid, ' \\\\\n');
 end
 fprintf(fid, '\\bottomrule\n');
