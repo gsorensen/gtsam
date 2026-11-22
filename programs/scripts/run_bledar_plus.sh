@@ -11,7 +11,8 @@
 # Input:  $ROOT/data/f<F>/*.csv (export_t9_estimation.m in parnav-scripts;
 #         run with -e to make them first).
 # Output: $ROOT/results/f<F>/{est,nis}_<mode>.csv and log_<mode>.txt,
-#         $ROOT/paper/figures/*.pdf, $ROOT/paper/tables/*.tex.
+#         $ROOT/paper/figures/*.pdf, $ROOT/paper/tables/*.tex
+#         (plot_bledar_plus_paper.m: paper figures against RTK).
 #
 # Usage: run_bledar_plus.sh [-e]   (-e: run the MATLAB export first)
 # Environment: ROOT (default /Volumes/T9/bledar_plus)
@@ -74,4 +75,8 @@ done
 # (flight 2 uses the flight 4 CS sigma: its own CS is not usable).
 "$REPO/.venv/bin/python" "$REPO/programs/scripts/plot_bledar_plus_dop.py" \
   "$ROOT/data" "$ROOT/paper" 2:1043:1193:1700:0.93:0.92:1.27,4:236:286:1160:2.91:1.30:1.27 |
+  tee -a "$ROOT/results/summary.txt"
+
+# Paper figures and RMSE table against the RTK reference (MATLAB).
+(cd "$REPO/programs/scripts" && ROOT="$ROOT" "$MATLAB" -batch plot_bledar_plus_paper) |
   tee -a "$ROOT/results/summary.txt"
