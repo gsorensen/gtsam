@@ -22,11 +22,11 @@
 #   3. analysis of the runs without EXCLUDE_RUNS (manifest and summaries in
 #      ROOT/results/no_failed) into ROOT/paper, and of all runs (summaries in
 #      ROOT/results/all100) into ROOT/paper_all100. Each paper folder gets:
-#      tables (paper_sims.py: sim1_rmse.tex, sim1_nees.tex;
-#      sim1_nees_wide_table.py: sim1_nees_wide.tex) and figures (the NEES
+#      tables (matlab/paper_sims.m: sim1_rmse.tex, sim1_nees.tex and
+#      sim1_nees_wide.tex) and figures (the NEES
 #      figures of plot_paper_nees_ml and plot_paper_nees_combined_ml, without
 #      the lines in FIG_SKIP_LINES, and sim1_profile.pdf of
-#      plot_sim1_profile.py),
+#      plot_sim1_profile_ml.m),
 #   4. delete the input CSVs (KEEP_INPUTS=1 keeps them).
 # The defaults give the paper version sim1_v6: ANALYSIS_ONLY=1 remakes its
 # paper files from its results. A full run into a ROOT that already has
@@ -243,21 +243,22 @@ addpath('$REPO/programs/scripts/matlab'); $calls" 2>&1 \
 run_takeoff_mems_simulation") > /dev/null 2>&1
       clean="$tmp/$(basename "$CLEAN")"
     fi
-    "$REPO/.venv/bin/python" "$REPO/programs/scripts/plot_sim1_profile.py" "$clean" \
-      "$fig/sim1_profile.pdf"
+    "$MATLAB" -batch "set(0, 'DefaultFigureVisible', 'off'); \
+addpath('$REPO/programs/scripts/matlab'); plot_sim1_profile_ml('$clean', '$fig/sim1_profile')" 2>&1 \
+      | { grep -v "Directory access" || true; } >&2
     [[ -n "$tmp" ]] && rm -rf "$tmp"
     PROFILE_PDF="$fig/sim1_profile.pdf"
   else
-    cp -X "$PROFILE_PDF" "$fig/sim1_profile.pdf"
+    cp -X "$PROFILE_PDF" "${PROFILE_PDF%.pdf}.png" "$fig/"
   fi
 }
 
 analyse() {  # $1 manifest, $2 summary dir, $3 paper dir
   mkdir -p "$2" "$3/tables" "$3/figures"
-  "$REPO/.venv/bin/python" "$REPO/programs/scripts/paper_sims.py" sim1 \
-    "$1" --out-dir "$2" --table-dir "$3/tables" | tee "$2/summary.txt"
-  "$REPO/.venv/bin/python" "$REPO/programs/scripts/sim1_nees_wide_table.py" \
-    "$2/nees_time.tsv" "$3/tables"
+  "$MATLAB" -batch "addpath('$REPO/programs/scripts/matlab'); \
+paper_sims('sim1', '$1', '$2', '$3/tables'); \
+paper_sims('sim1_wide', '$2/nees_time.tsv', '', '$3/tables')" 2>&1 \
+    | { grep -v "Directory access" || true; } | tee "$2/summary.txt"
   echo "=== sim1: figures in $3/figures" >&2
   figures "$2/nees_time.tsv" "$3/figures"
 }

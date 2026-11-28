@@ -11,10 +11,12 @@
 #   1. generate MC_RUNS input CSVs in DATA_DIR (run_longrange_ecef_simulation.m;
 #      about 16 GB for 100 runs),
 #   2. run the fixed-lag smoother: result CSVs and manifest in ROOT/results,
-#   3. paper_sims.py sim2: summaries in ROOT/results, LaTeX tables
+#   3. matlab/paper_sims.m: summaries in ROOT/results, LaTeX tables
 #      (sim2_rmse.tex, sim2_nees.tex) in ROOT/paper/tables,
-#   4. figures in ROOT/paper/figures: sim2_nees (plot_paper_nees_ml) and
-#      longrange_gm_cb_outages_sim2 (plot_gm_cb_outages_ml),
+#   4. figures in ROOT/paper/figures: sim2_nees (plot_paper_nees_ml),
+#      longrange_gm_cb_outages_sim2 (plot_gm_cb_outages_ml) and the paper
+#      figure sim2_path.pdf (plot_sim2_path_ml.m; from one clean run, made in a
+#      temporary folder if the inputs are gone),
 #   5. delete the input CSVs (KEEP_INPUTS=1 keeps them).
 #
 # Environment:
@@ -100,8 +102,9 @@ run_longrange_ecef_simulation") 2>&1 | { grep -v "^Saved .*_noisy_biased" || tru
 fi
 
 echo "=== sim2: analyse" >&2
-"$REPO/.venv/bin/python" "$REPO/programs/scripts/paper_sims.py" sim2 \
-  "$MANIFEST" --out-dir "$RES" --table-dir "$ROOT/paper/tables" | tee "$RES/summary.txt"
+"$MATLAB" -batch "addpath('$REPO/programs/scripts/matlab'); \
+paper_sims('sim2', '$MANIFEST', '$RES', '$ROOT/paper/tables')" 2>&1 \
+  | { grep -v "Directory access" || true; } | tee "$RES/summary.txt"
 
 echo "=== sim2: figures" >&2
 # The GM/CB outage figure is for Ours only.
@@ -111,6 +114,21 @@ plot_paper_nees_ml('$RES/nees_time.tsv', '$ROOT/paper/figures/sim2_nees', \
 [], [\"Att\" \"Vel\" \"Pos\" \"AccB\" \"GyrB\"], [], [0.2 20], [], [], false, false); \
 plot_gm_cb_outages_ml('$RES/manifest_ours.tsv', 'sim2', '$ROOT/paper/figures')" 2>&1 \
   | { grep -v "Directory access" || true; } >&2
+
+# Flight path (paper figure): one clean run of the generator.
+CLEAN="$DATA_DIR/longrange_${DTAG}_01_100Hz_aided_at_1Hz_cpp.csv"
+TMP=""
+if [[ ! -s "$CLEAN" ]]; then
+  TMP="$(mktemp -d)"
+  (cd "$SIM_DIR" && "$MATLAB" -batch "manoeuvre_mode='nominal'; imu_grades={'fog'}; \
+aiding='gnss'; num_mc_runs=1; data_dir='$TMP'; fig_dir='$TMP'; save_figures=false; \
+run_longrange_ecef_simulation") > /dev/null 2>&1
+  CLEAN="$TMP/$(basename "$CLEAN")"
+fi
+"$MATLAB" -batch "set(0, 'DefaultFigureVisible', 'off'); \
+addpath('$REPO/programs/scripts/matlab'); plot_sim2_path_ml('$CLEAN', '$ROOT/paper/figures/sim2_path')" 2>&1 \
+  | { grep -v "Directory access" || true; } >&2
+[[ -n "$TMP" ]] && rm -rf "$TMP"
 
 if [[ "${ANALYSIS_ONLY:-0}" != 1 && "${KEEP_INPUTS:-0}" != 1 ]]; then
   echo "=== sim2: delete input CSVs" >&2
