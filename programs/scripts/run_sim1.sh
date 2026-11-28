@@ -19,22 +19,34 @@
 # x heading prior (known 2/2/2, unknown 2/2/90 deg) x smoother lag.
 #   1. generate MC_RUNS input CSVs in DATA_DIR,
 #   2. run the fixed-lag smoother: result CSVs and manifest in ROOT/results,
-#   3. paper_sims.py sim1: summaries in ROOT/results, LaTeX tables
-#      (sim1_rmse.tex, sim1_nees.tex) in ROOT/paper/tables; sim1_nees_wide_table.py:
-#      sim1_nees_wide.tex in the same folder,
-#   4. figures (plot_paper_nees_ml): sim1_nees_unknown, sim1_nees_known in
-#      ROOT/paper/figures,
-#   5. delete the input CSVs (KEEP_INPUTS=1 keeps them).
+#   3. analysis of the runs without EXCLUDE_RUNS (manifest and summaries in
+#      ROOT/results/no_failed) into ROOT/paper, and of all runs (summaries in
+#      ROOT/results/all100) into ROOT/paper_all100. Each paper folder gets:
+#      tables (paper_sims.py: sim1_rmse.tex, sim1_nees.tex;
+#      sim1_nees_wide_table.py: sim1_nees_wide.tex) and figures (the NEES
+#      figures of plot_paper_nees_ml and plot_paper_nees_combined_ml, without
+#      the lines in FIG_SKIP_LINES, and sim1_profile.pdf of
+#      plot_sim1_profile.py),
+#   4. delete the input CSVs (KEEP_INPUTS=1 keeps them).
+# The defaults give the paper version sim1_v6: ANALYSIS_ONLY=1 remakes its
+# paper files from its results. A full run into a ROOT that already has
+# results needs OVERWRITE=1.
 #
 # Environment:
 #   MC_RUNS   Monte Carlo runs (default 100)
-#   ROOT      storage root (default /Volumes/T9/TAES/sim1_v2)
+#   ROOT      storage root (default /Volumes/T9/TAES/sim1_v6, the paper version)
 #   DATA_DIR  input CSV dir (default parnav_ins_simulator/data/sim1_inputs)
 #   LAGS      smoother lags [s] (default "2 5")
 #   INITS     initial attitude sigmas r,p,y [deg] (default "2,2,2 2,2,90")
 #   FILTERS   filters to run (default "gtsam brossard ours vanloan eskf
-#             eskf_g liekf"); only filters with no lag (eskf, eskf_g, liekf):
-#             keep the smoother results and add or replace these filters
+#             liekf", the filters of sim1_v6; eskf_g is also available);
+#             only filters with no lag (eskf, eskf_g, liekf): keep the
+#             smoother results and add or replace these filters
+#   EXCLUDE_RUNS  runs left out of ROOT/paper for all filters (default
+#             "77,82": the ESKF diverges; empty: none, and no paper_all100)
+#   FIG_SKIP_LINES  filter labels left out of the figures, separated by '|'
+#             (default "Van Loan": the same as Ours; it stays in the tables)
+#   OVERWRITE 1: allow a full run into a ROOT that already has results
 #   ESKF_MECH ESKF mechanisation: as_is (default), exact_q or improved
 #   IMU_SUB   truth sub-steps for each IMU sample (default 20)
 #   IMU_AGG   aggregation of the high-rate samples: coning_sculling (default;
@@ -64,11 +76,13 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BIN="${BIN:-$REPO/_build/programs/LongRangeFixedLagSmoother}"
 SIM_DIR="${SIM_DIR:-/Users/ghms/ws/ntnu/parnav_ins_simulator/ins_mekf}"
 MC_RUNS="${MC_RUNS:-100}"
-ROOT="${ROOT:-/Volumes/T9/TAES/sim1_v2}"
+ROOT="${ROOT:-/Volumes/T9/TAES/sim1_v6}"
 DATA_DIR="${DATA_DIR:-/Users/ghms/ws/ntnu/parnav_ins_simulator/data/sim1_inputs}"
 LAGS="${LAGS:-2 5}"
 INITS="${INITS:-2,2,2 2,2,90}"
-FILTERS="${FILTERS:-gtsam brossard ours vanloan eskf eskf_g liekf}"
+FILTERS="${FILTERS:-gtsam brossard ours vanloan eskf liekf}"
+EXCLUDE_RUNS="${EXCLUDE_RUNS-77,82}"
+FIG_SKIP_LINES="${FIG_SKIP_LINES-Van Loan}"
 ESKF_MECH="${ESKF_MECH:-as_is}"
 EKF_BIN="${EKF_BIN:-$REPO/_build/programs/EkfSim1}"
 FGO_FILTERS=""; NOLAG_FILTERS=""
@@ -104,6 +118,12 @@ flags_of() {  # smoother flags of a filter
     *) echo "Unknown filter: $1" >&2; exit 1 ;;
   esac
 }
+
+if [[ "${ANALYSIS_ONLY:-0}" != 1 && -s "$RES/manifest.tsv" && "${OVERWRITE:-0}" != 1 ]]; then
+  echo "$RES/manifest.tsv exists: set OVERWRITE=1 to run into $ROOT, or" \
+    "ANALYSIS_ONLY=1 to remake the paper files" >&2
+  exit 1
+fi
 
 if [[ "${ANALYSIS_ONLY:-0}" != 1 ]]; then
   echo "=== sim1: generate $MC_RUNS runs (profile $PROFILE, imu_sub $IMU_SUB, $IMU_AGG)" >&2
@@ -191,29 +211,79 @@ profile='$PROFILE'; imu_agg='$IMU_AGG'; data_dir='$DATA_DIR'; ${OUTAGE_SPEC}run_
   done
 fi
 
-echo "=== sim1: analyse" >&2
-"$REPO/.venv/bin/python" "$REPO/programs/scripts/paper_sims.py" sim1 \
-  "$RES/manifest.tsv" --out-dir "$RES" --table-dir "$ROOT/paper/tables" \
-  | tee "$RES/summary.txt"
-"$REPO/.venv/bin/python" "$REPO/programs/scripts/sim1_nees_wide_table.py" \
-  "$RES/nees_time.tsv" "$ROOT/paper/tables"
+GEN_ARGS="imu_hz=$IMU_HZ; imu_sub=$IMU_SUB; profile='$PROFILE'; imu_agg='$IMU_AGG'; ${OUTAGE_SPEC}"
+CLEAN="$DATA_DIR/${PREFIX}_01_${IMU_HZ}Hz_aided_at_1Hz_cpp.csv"
+PROFILE_PDF=""
 
-echo "=== sim1: figures" >&2
+figures() {  # $1 nees_time.tsv, $2 figure dir
+  local tsv="$1" fig="$2" ftsv="${1%.tsv}_fig.tsv"
+  # Leave the FIG_SKIP_LINES filters out of the figures (column 2: line).
+  awk -F'\t' -v skip="$FIG_SKIP_LINES" 'BEGIN {n = split(skip, s, "|")}
+    {for (i = 1; i <= n; i++) if (s[i] != "" && $2 == s[i]) next; print}' \
+    "$tsv" > "$ftsv"
+  local lags_m="[${LAGS}]" B='["Att" "Vel" "Pos"]' calls="" lag
+  calls+="plot_paper_nees_ml('$ftsv', '$fig/sim1_nees_unknown', $(panels Unknown), $B); "
+  calls+="plot_paper_nees_ml('$ftsv', '$fig/sim1_nees_known', $(panels Known), $B); "
+  calls+="plot_paper_nees_combined_ml('$ftsv', '$fig/sim1_nees_combined', $lags_m); "
+  for lag in $LAGS; do
+    calls+="plot_paper_nees_combined_ml('$ftsv', '$fig/sim1_nees_combined_lag$lag', $lag); "
+    calls+="plot_paper_nees_ml('$ftsv', '$fig/sim1_nees_lag$lag', [\"Known heading, lag $lag s\" \"Unknown heading, lag $lag s\"], $B, [], [], [660 720], 3, false); "
+    calls+="plot_paper_nees_ml('$ftsv', '$fig/sim1_nees_known_lag$lag', \"Known heading, lag $lag s\", $B, [], [], [660 720], 3, false, false); "
+    calls+="plot_paper_nees_ml('$ftsv', '$fig/sim1_nees_unknown_lag$lag', \"Unknown heading, lag $lag s\", $B, [], [], [660 720], 3, false, false); "
+  done
+  "$MATLAB" -batch "set(0, 'DefaultFigureVisible', 'off'); \
+addpath('$REPO/programs/scripts/matlab'); $calls" 2>&1 \
+    | { grep -v "Directory access" || true; } >&2
+  # Flight profile (one clean run); made once, then copied.
+  if [[ -z "$PROFILE_PDF" ]]; then
+    local clean="$CLEAN" tmp=""
+    if [[ ! -s "$clean" ]]; then
+      tmp="$(mktemp -d)"
+      (cd "$SIM_DIR" && "$MATLAB" -batch "num_mc_runs=1; ${GEN_ARGS}data_dir='$tmp'; \
+run_takeoff_mems_simulation") > /dev/null 2>&1
+      clean="$tmp/$(basename "$CLEAN")"
+    fi
+    "$REPO/.venv/bin/python" "$REPO/programs/scripts/plot_sim1_profile.py" "$clean" \
+      "$fig/sim1_profile.pdf"
+    [[ -n "$tmp" ]] && rm -rf "$tmp"
+    PROFILE_PDF="$fig/sim1_profile.pdf"
+  else
+    cp -X "$PROFILE_PDF" "$fig/sim1_profile.pdf"
+  fi
+}
+
+analyse() {  # $1 manifest, $2 summary dir, $3 paper dir
+  mkdir -p "$2" "$3/tables" "$3/figures"
+  "$REPO/.venv/bin/python" "$REPO/programs/scripts/paper_sims.py" sim1 \
+    "$1" --out-dir "$2" --table-dir "$3/tables" | tee "$2/summary.txt"
+  "$REPO/.venv/bin/python" "$REPO/programs/scripts/sim1_nees_wide_table.py" \
+    "$2/nees_time.tsv" "$3/tables"
+  echo "=== sim1: figures in $3/figures" >&2
+  figures "$2/nees_time.tsv" "$3/figures"
+}
+
 panels() {  # MATLAB string array of the panels of one heading prior
   local s=""
   for lag in $LAGS; do s+="\"$1 heading, lag $lag s\" "; done
   echo "[$s]"
 }
-"$MATLAB" -batch "addpath('$REPO/programs/scripts/matlab'); \
-plot_paper_nees_ml('$RES/nees_time.tsv', '$ROOT/paper/figures/sim1_nees_unknown', \
-$(panels Unknown), [\"Att\" \"Vel\" \"Pos\"]); \
-plot_paper_nees_ml('$RES/nees_time.tsv', '$ROOT/paper/figures/sim1_nees_known', \
-$(panels Known), [\"Att\" \"Vel\" \"Pos\"])" 2>&1 \
-  | { grep -v "Directory access" || true; } >&2
+
+if [[ -n "$EXCLUDE_RUNS" ]]; then
+  echo "=== sim1: analyse, runs $EXCLUDE_RUNS left out -> $ROOT/paper" >&2
+  mkdir -p "$RES/no_failed"
+  awk -F'\t' -v ex="$EXCLUDE_RUNS" 'BEGIN {n = split(ex, e, ","); for (i = 1; i <= n; i++) x[e[i] + 0] = 1}
+    !(($5 + 0) in x)' "$RES/manifest.tsv" > "$RES/no_failed/manifest.tsv"
+  analyse "$RES/no_failed/manifest.tsv" "$RES/no_failed" "$ROOT/paper"
+  echo "=== sim1: analyse, all runs -> $ROOT/paper_all100" >&2
+  analyse "$RES/manifest.tsv" "$RES/all100" "$ROOT/paper_all100"
+else
+  echo "=== sim1: analyse, all runs -> $ROOT/paper" >&2
+  analyse "$RES/manifest.tsv" "$RES/all100" "$ROOT/paper"
+fi
 
 if [[ "${ANALYSIS_ONLY:-0}" != 1 && "${KEEP_INPUTS:-0}" != 1 ]]; then
   echo "=== sim1: delete input CSVs" >&2
   find "$DATA_DIR" -maxdepth 1 -name "${PREFIX}_[0-9]*_cpp.csv" -delete
 fi
 find "$ROOT" -name '._*' -delete   # macOS metadata files on exFAT
-echo "Done. Paper files: $ROOT/paper/{tables,figures}. Results: $RES." >&2
+echo "Done. Paper files: $ROOT/paper/{tables,figures} (sync_sims_to_overleaf.sh). Results: $RES." >&2
