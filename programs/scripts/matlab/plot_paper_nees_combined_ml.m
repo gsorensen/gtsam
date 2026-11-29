@@ -1,6 +1,6 @@
 function plot_paper_nees_combined_ml(tsv, out_base, lag, blocks, fig_size, leg_cols)
 %PLOT_PAPER_NEES_COMBINED_ML Sim 1 mean NEES, known and unknown heading in the
-%same panels: known heading solid, unknown heading dash-dot (paper_sims.m
+%same panels: known heading solid, unknown heading dash-dot (make_paper_outputs.m
 %series).
 %   tsv: nees_time.tsv (panel, line, block, t, gnss, nees, runs).
 %   out_base: output file without extension (.pdf and .png are written).

@@ -1,5 +1,5 @@
 function plot_paper_nees_ml(tsv, out_base, panels, blocks, xl, yl, fig_size, leg_cols, outage_legend, band_legend)
-%PLOT_PAPER_NEES_ML Mean NEES over time for the paper sims (paper_sims.m).
+%PLOT_PAPER_NEES_ML Mean NEES over time for the paper sims (make_paper_outputs.m).
 %   tsv: nees_time.tsv (panel, line, block, t, gnss, nees, runs).
 %   out_base: output file without extension (.pdf and .png are written).
 %   panels: string array of panel names, one column each (default: all).

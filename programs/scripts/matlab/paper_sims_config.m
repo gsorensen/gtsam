@@ -1,8 +1,17 @@
 function C = paper_sims_config()
-%PAPER_SIMS_CONFIG Configuration of paper_sims.m and sim1_nees_wide_table.m:
-%   error columns, units and number formats, the Sim 1 phases, filters,
-%   heading priors and table columns, and the Sim 2 bias models, methods and
-%   table rows. Edit here to change the tables.
+%PAPER_SIMS_CONFIG Settings of make_paper_outputs.m and its table functions:
+%   result folders, error columns, units and number formats, the Sim 1
+%   phases, filters, heading priors, table columns, left-out runs and figure
+%   lines, and the Sim 2 bias models, methods and table rows. Edit here to
+%   change the tables and figures.
+
+% ------------------------------ Paths -------------------------------
+% Result folders of the paper versions (make_paper_outputs default).
+C.root.sim1 = '/Volumes/T9/TAES/sim1_v6';
+C.root.sim2 = '/Volumes/T9/TAES/sim2_v3';
+% Generator scripts (parnav_ins_simulator), for the clean run of the profile
+% and path figures.
+C.sim_dir = '/Users/ghms/ws/ntnu/parnav_ins_simulator/ins_mekf';
 
 C.blocks = {'Att', 'Vel', 'Pos', 'AccB', 'GyrB'};
 C.err.Att  = {'att_err_roll', 'att_err_pitch', 'att_err_yaw'};
@@ -40,6 +49,12 @@ C.sim1_inits = {'2,2,2', 'Known heading ($\sigma_\psi = 2^\circ$)'; ...
 C.sim1_rmse_cols = {'Att', 'takeoff'; 'Att', 'flight'; 'Vel', 'flight'; ...
                     'Vel', 'outage'; 'Pos', 'outage'};
 C.sim1_nees_cols = C.sim1_rmse_cols;
+% Runs left out of paper/ for all filters (the ESKF diverges); paper_all100/
+% has all runs. [] : all runs in paper/.
+C.sim1_exclude_runs = [77 82];
+% Filter labels left out of the NEES figures (Van Loan is the same as Ours;
+% it stays in the tables).
+C.sim1_fig_skip = {'Van Loan'};
 
 % ------------------------------- Sim 2 -------------------------------
 C.sim2_biases = {'cb', 'CB'; 'gm', 'GM'};
