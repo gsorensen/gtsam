@@ -199,11 +199,6 @@ void PreintegratedCombinedMeasurements2T<PreintegrationType, BiasType>::
                              &w_hat);
   this->accumulateGravity(gamma, dt);
 
-  // Row blocks for the SE_2(3) tangent: [0..2] theta, [3..5] nu, [6..8] rho.
-  const Matrix3 theta_H_omega = C.topRows<3>();
-  const Matrix3 nu_H_acc = B.middleRows<3>(3);
-  const Matrix3 rho_H_acc = B.bottomRows<3>();
-
   // 2. Build the full 15x15 transition A_i in [theta, nu, rho, ba, bg] order.
   //    Its top-left 9x9 block is the SE_2(3) transition A returned by update().
   Eigen::Matrix<double, 15, 15> A_i;
@@ -223,10 +218,10 @@ void PreintegratedCombinedMeasurements2T<PreintegrationType, BiasType>::
   // A_i.block<6,6>(9,9) below, so d(corrected)/d(bias) = -I for both bias types
   // and either in-window decay setting (scaling by beta here as well would
   // apply the decay twice). The off-diag gets the *positive* measurement
-  // Jacobian (sign cancels via A_i P A_i^T).
-  A_i.block<3, 3>(0, 12) = theta_H_omega;  // theta <- b_gyro
-  A_i.block<3, 3>(3, 9) = nu_H_acc;        // nu    <- b_acc
-  A_i.block<3, 3>(6, 9) = rho_H_acc;       // rho   <- b_acc
+  // Jacobian (sign cancels via A_i P A_i^T). All of B and C go in: the
+  // ConstantBodyImu G has nonzero nu <- b_gyro and rho <- b_gyro blocks.
+  A_i.block<9, 3>(0, 9) = B;   // pose <- b_acc
+  A_i.block<9, 3>(0, 12) = C;  // pose <- b_gyro
 
   // Bias block transition (identity for ConstantBias, exp(-dt/tau)*I for GM).
   A_i.block<6, 6>(9, 9) = this->p().biasFTransition(dt, this->biasHat_);
