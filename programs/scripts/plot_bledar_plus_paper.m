@@ -154,7 +154,7 @@ rmse = nan(numel(cases), 8);                       % N E D hor 3D roll pitch yaw
 for ci = 1:numel(cases)
     c = cases(ci); S = D.(sprintf('f%d', c.f));
     E = readtable(fullfile(root, 'results', ['f' c.grp], sprintf('est_%s.csv', c.mode)));
-    [T, Ev, Sv, rmse(ci, :)] = case_errors(E, S, c.tho, l_rear, b_head);
+    [T, Ev, Sv, rmse(ci, :)] = bledar_case_errors(E, S, c.tho, l_rear, b_head);
     R(ci) = struct('T', {T}, 'E', {Ev}, 'S', {Sv});  %#ok<SAGROW>
 
     fig = figure('Units', 'inches', 'Position', [1 1 W2 3.4], 'Color', 'w');
@@ -256,7 +256,7 @@ if isfolder(fullfile(bdir, 'est'))
     Rb = struct(); rm_b = nan(3, 8);
     for i = 1:3
         E = readtable(fullfile(bdir, runs{i,1}, 'est_cs.csv'));
-        [Rb(i).T, Rb(i).E, Rb(i).S, rm_b(i,:)] = case_errors(E, S, tho_b, l_rear, b_head);
+        [Rb(i).T, Rb(i).E, Rb(i).S, rm_b(i,:)] = bledar_case_errors(E, S, tho_b, l_rear, b_head);
         fprintf('F4 reflector calibration %-6s RMSE: 3D %.2f m, yaw %.2f deg\n', runs{i,1}, rm_b(i,5), rm_b(i,8));
     end
 
@@ -371,47 +371,6 @@ if isfolder(fullfile(bdir, 'est'))
 end
 
 %% Local functions
-function [T, Ev, Sv, rm] = case_errors(E, S, tho, l_rear, b_head)
-    % Errors of one run (table E of est_*.csv) against the reference of
-    % flight S: position at the GNSS antenna against RTK, roll and pitch
-    % against DUNE, yaw (heading of R_nb b) against the RTK heading. T, Ev,
-    % Sv: cells of time, error and 1-sigma for pN pE pD roll pitch yaw.
-    % rm: RMSE after the handover tho (N E D hor 3D roll pitch yaw).
-    te = E.time; eul = [E.roll E.pitch E.yaw];
-    pa = [E.pn E.pe E.pd] + rotate_zyx(eul, l_rear);
-    m = S.rtk_t >= te(1) & S.rtk_t <= te(end);
-    tp = S.rtk_t(m);
-    ep = interp1(te, pa, tp) - S.rtk_p(m, :);
-    sp = interp1(te, [E.s_pn E.s_pe E.s_pd], tp);
-    dn = S.dune; ma = te >= dn.time(1) & te <= dn.time(end);
-    ta = te(ma);
-    era = rad2deg(wrapToPi(eul(ma, 1:2) - interp1(dn.time, [dn.roll dn.pitch], ta)));
-    sra = rad2deg([E.s_roll(ma) E.s_pitch(ma)]);
-    bn = rotate_zyx(eul, b_head);
-    he = unwrap(atan2(bn(:,2), bn(:,1)));
-    mh = S.head_t >= te(1) & S.head_t <= te(end);
-    th = S.head_t(mh);
-    ey = rad2deg(wrapToPi(interp1(te, he, th) - S.head(mh)));
-    sy = rad2deg(interp1(te, E.s_yaw, th));
-    T = {tp, tp, tp, ta, ta, th}; Ev = {ep(:,1), ep(:,2), ep(:,3), era(:,1), era(:,2), ey};
-    Sv = {sp(:,1), sp(:,2), sp(:,3), sra(:,1), sra(:,2), sy};
-    r3 = @(x) sqrt(mean(x.^2, 'omitnan'));
-    q = tp >= tho; rm = nan(1, 8);
-    rm(1:3) = [r3(ep(q,1)) r3(ep(q,2)) r3(ep(q,3))];
-    rm(4) = r3(vecnorm(ep(q,1:2), 2, 2)); rm(5) = r3(vecnorm(ep(q,:), 2, 2));
-    q = ta >= tho; rm(6:7) = [r3(era(q,1)) r3(era(q,2))];
-    rm(8) = r3(ey(th >= tho));
-end
-
-function v = rotate_zyx(eul, l)
-    % R_nb * l for each row of eul = [roll pitch yaw] (ZYX), l a 1 x 3 vector.
-    cr = cos(eul(:,1)); sr = sin(eul(:,1)); cp = cos(eul(:,2)); sp = sin(eul(:,2));
-    cy = cos(eul(:,3)); sy = sin(eul(:,3));
-    v = [cy.*cp*l(1) + (cy.*sp.*sr - sy.*cr)*l(2) + (cy.*sp.*cr + sy.*sr)*l(3), ...
-         sy.*cp*l(1) + (sy.*sp.*sr + cy.*cr)*l(2) + (sy.*sp.*cr - cy.*sr)*l(3), ...
-         -sp*l(1) + cp.*sr*l(2) + cp.*cr*l(3)];
-end
-
 function c = hex2rgb(h)
     c = sscanf(h(2:end), '%2x%2x%2x', [1 3]) / 255;
 end
