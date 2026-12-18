@@ -26,14 +26,16 @@
  * constant (c = 1, --gm-c; c <= 0: no kernel).
  *
  * --estimate-beacons (mode cs): the five reflector positions are states
- * L(l), l = 1..5, with no prior. During the GNSS phase the CS ranges are kept
- * with the GNSS-aided position of the keyframe. At the handover each
- * reflector is initialised by trilateration of these ranges (linear least
- * squares, then Gauss-Newton), and the kept ranges become unary range factors
- * on L(l). After the handover the CS ranges are pose-reflector range factors.
- * The L(l) timestamps are renewed at each keyframe, so the fixed-lag smoother
- * never marginalises them. Output: beacons_cs.csv (estimate and 1-sigma every
- * second) and beacons_init_cs.csv (initial guess from the trilateration).
+ * L(l), l = 1..5, estimated online from the start of the run. Initial guess
+ * (--beacon-init): zero = all at the ground station (t_rn); random = uniform
+ * in a disc of radius --beacon-radius around the ground station, at its
+ * height (--beacon-seed). Each L(l) has a weak isotropic prior at its
+ * initial guess (--beacon-prior-sigma), because one range cannot fix a 3D
+ * point. All CS ranges are pose-reflector range factors; GNSS and heading
+ * aid the poses until the handover. The L(l) timestamps are renewed at each
+ * keyframe, so the fixed-lag smoother never marginalises them. Output:
+ * beacons_cs.csv (estimate and 1-sigma every second) and
+ * beacons_init_cs.csv (initial guess).
  *
  * NIS: for each aiding measurement after the handover, the program first
  * adds the IMU factor, then takes the predicted pose and its marginal
@@ -68,6 +70,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <random>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -127,6 +130,25 @@ struct Options {
   // accepted (cs.csv) keeps the resolver alias; it is gated, but without
   // the chance limit.
   bool cs_raw = false, cs_resolved = false;
+  // --level-at-start: initial roll and pitch from the mean specific force
+  // over [start, start + 3 s] instead of the static window (flight 2
+  // sub-flights: the drone stands at another tilt after each landing).
+  bool level_at_start = false;
+  // --v0-gnss: initial velocity from the GNSS displacement over
+  // [start - 1, start + 1] (sigma 0.3 m/s) instead of zero (sigma 0.1 m/s).
+  // Flight 2 sub-flights: the drone moves before the take-off.
+  bool v0_gnss = false;
+  // --cs-max-radial-speed v: after the handover, reject a CS range when the
+  // estimated radial speed to its reflector is v m/s or more (0: off). Above
+  // about 2.5 m/s the CS tone phase is random (usable_t9 report, Table 7).
+  double cs_max_vr = 0.0;
+  // --cs-min-coherence c: drop a CS range whose phase coherence (column 3 of
+  // cs_coherence.csv, export_t9_estimation.m) is below c (0: off). Flight 2:
+  // C > 0.5 keeps 97 % of the correct procedures (cs_coherence_t9.m).
+  double cs_min_coh = 0.0;
+  // --cs-file f: CS ranges from f in the data directory instead of cs.csv
+  // (flight 3: cs_synth.csv, synthetic R5 ranges of make_f3_synthetic_cs.m).
+  std::string cs_file;
   // --no-heading: no dual-antenna heading factor (the initial yaw still
   // comes from the heading). Test of the heading reference.
   bool no_heading = false;
@@ -137,6 +159,9 @@ struct Options {
   double heading_offset_deg = 0.0;
   // --estimate-beacons: CS reflector positions as states (mode cs).
   bool estimate_beacons = false;
+  bool beacon_random = false;  // --beacon-init {zero|random}
+  double beacon_radius = 50.0, beacon_prior_sigma = 50.0;  // [m]
+  unsigned beacon_seed = 1;
   // --dfcs-link l: dfcs mode uses the CS range to reflector Rl (default 5,
   // R5 at the ground station). The DF stays at the ground station.
   int dfcs_link = 5;
@@ -171,11 +196,20 @@ static void print_usage(const char* prog) {
       << "  --baro-sigma <m>          barometer height sigma (default 1)\n"
       << "  --no-heading              no dual-antenna heading factor\n"
       << "  --estimate-beacons        cs mode: reflector positions as states\n"
+      << "  --beacon-init <zero|random>  initial guess (default zero = at GS)\n"
+      << "  --beacon-radius <m>       random: disc radius (default 50)\n"
+      << "  --beacon-seed <n>         random: seed (default 1)\n"
+      << "  --beacon-prior-sigma <m>  prior at the initial guess (default 50)\n"
       << "  --dfcs-link <l>           dfcs mode: CS reflector Rl (default 5)\n"
       << "  --heading-offset <deg>    subtracted from the heading (default 0)\n"
       << "  --range-tiers <r1,r2,k1,k2,k3>  DF/CS sigma x k by range tier\n"
       << "  --gm-c <c>                Geman-McClure constant (default 1)\n"
       << "  --cs-raw                  CS from cs_raw.csv (no ambiguity resolution)\n"
+      << "  --level-at-start          roll/pitch from [start, start+3 s], not the static window\n"
+      << "  --v0-gnss                 initial velocity from GNSS, not zero\n"
+      << "  --cs-max-radial-speed <v> reject CS at radial speed >= v m/s (0: off)\n"
+      << "  --cs-min-coherence <c>    drop CS with phase coherence below c (0: off)\n"
+      << "  --cs-file <f>             CS from <data-dir>/<f> instead of cs.csv\n"
       << "  --cs-resolved             with --cs-raw: keep the resolver alias where\n"
       << "                            cs.csv has the range\n"
       << "  --cs-gate <g>             nearest alias + NIS gate for CS (0 = off)\n"
@@ -220,8 +254,21 @@ static bool parse_args(int argc, char** argv, Options& o) {
     else if (a == "--baro-sigma") o.baro_sigma = std::stod(val());
     else if (a == "--gm-c") o.gm_c = std::stod(val());
     else if (a == "--cs-raw") o.cs_raw = true;
+    else if (a == "--level-at-start") o.level_at_start = true;
+    else if (a == "--v0-gnss") o.v0_gnss = true;
+    else if (a == "--cs-max-radial-speed") o.cs_max_vr = std::stod(val());
+    else if (a == "--cs-min-coherence") o.cs_min_coh = std::stod(val());
+    else if (a == "--cs-file") o.cs_file = val();
     else if (a == "--no-heading") o.no_heading = true;
     else if (a == "--estimate-beacons") o.estimate_beacons = true;
+    else if (a == "--beacon-init") {
+      const std::string v = val();
+      if (v != "zero" && v != "random") return false;
+      o.beacon_random = v == "random";
+    }
+    else if (a == "--beacon-radius") o.beacon_radius = std::stod(val());
+    else if (a == "--beacon-seed") o.beacon_seed = std::stoul(val());
+    else if (a == "--beacon-prior-sigma") o.beacon_prior_sigma = std::stod(val());
     else if (a == "--dfcs-link") o.dfcs_link = std::stoi(val());
     else if (a == "--heading-offset") o.heading_offset_deg = std::stod(val());
     else if (a == "--range-tiers") {
@@ -323,7 +370,7 @@ struct Data {
 
 static Data load_data(const std::string& dir, const double* cs_offset,
                       const double* uwb_offset, const char* cs_file,
-                      bool with_resolved) {
+                      bool with_resolved, double min_coh) {
   Data d;
   auto path = [&](const char* f) { return dir + "/" + f; };
   for (const auto& r : read_csv(path("imu.csv"))) {
@@ -345,8 +392,21 @@ static Data load_data(const std::string& dir, const double* cs_offset,
   if (with_resolved)
     for (const auto& r : read_csv(path("cs.csv")))
       resolved[{static_cast<int>(r[1]), std::llround(r[0] * 1e6)}] = r[2];
+  // Phase coherence by (link, time in us), for --cs-min-coherence.
+  std::map<std::pair<int, long long>, double> coherence;
+  if (min_coh > 0.0)
+    for (const auto& r : read_csv(path("cs_coherence.csv")))
+      coherence[{static_cast<int>(r[1]), std::llround(r[0] * 1e6)}] = r[2];
+  size_t n_low_coh = 0;
   for (const auto& r : read_csv(path(cs_file))) {
     const int l = static_cast<int>(r[1]);
+    if (min_coh > 0.0) {
+      const auto c = coherence.find({l, std::llround(r[0] * 1e6)});
+      if (c == coherence.end() || c->second < min_coh) {
+        ++n_low_coh;
+        continue;
+      }
+    }
     double z = r[2], known = 0.0;
     const auto it = resolved.find({l, std::llround(r[0] * 1e6)});
     if (it != resolved.end()) { z = it->second; known = 1.0; }
@@ -360,6 +420,8 @@ static Data load_data(const std::string& dir, const double* cs_offset,
   if (std::ifstream(path("baro.csv")))
     for (const auto& r : read_csv(path("baro.csv")))
       d.ev.push_back({r[0], Src::Baro, 0, Eigen::Vector3d(r[1], 0, 0)});
+  if (min_coh > 0.0)
+    printf("CS coherence < %.2f (or none): %zu ranges dropped\n", min_coh, n_low_coh);
   std::stable_sort(d.ev.begin(), d.ev.end(),
                    [](const Event& a, const Event& b) { return a.t < b.t; });
   for (const auto& r : read_csv(path("anchors.csv")))
@@ -456,60 +518,6 @@ static void static_calibrate(Data& d, double g, double& roll, double& pitch,
          pitch * 180 / M_PI);
 }
 
-// Range from a reflector state L to a known point p (GNSS phase).
-class BeaconRangeFactor : public gtsam::NoiseModelFactorN<gtsam::Point3> {
-  gtsam::Point3 p_;
-  double z_;
-
- public:
-  BeaconRangeFactor(gtsam::Key k, const gtsam::Point3& p, double z,
-                    const gtsam::SharedNoiseModel& n)
-      : gtsam::NoiseModelFactorN<gtsam::Point3>(n, k), p_(p), z_(z) {}
-  gtsam::Vector evaluateError(const gtsam::Point3& l,
-                              gtsam::OptionalMatrixType H) const override {
-    const gtsam::Vector3 d = l - p_;
-    const double r = d.norm();
-    if (H) *H = (d / r).transpose();
-    return gtsam::Vector1(r - z_);
-  }
-};
-
-// Trilateration of one reflector from ranges z_i at known points p_i:
-// linear least squares on |p_i - l|^2 = z_i^2 (unknowns l and |l|^2), then
-// Gauss-Newton on the ranges. Returns false if the geometry is degenerate.
-static bool trilaterate(const std::vector<gtsam::Point3>& p,
-                        const std::vector<double>& z, gtsam::Point3& l,
-                        double& rms) {
-  const int n = static_cast<int>(p.size());
-  if (n < 10) return false;
-  Eigen::MatrixXd A(n, 4);
-  Eigen::VectorXd b(n);
-  for (int i = 0; i < n; ++i) {
-    A.row(i) << -2.0 * p[i].transpose(), 1.0;
-    b(i) = z[i] * z[i] - p[i].squaredNorm();
-  }
-  Eigen::JacobiSVD<Eigen::MatrixXd> svd(A, Eigen::ComputeThinU | Eigen::ComputeThinV);
-  const Eigen::VectorXd sv = svd.singularValues();
-  printf("    trilateration: %d ranges, singular values %.3g .. %.3g\n", n,
-         sv(0), sv(sv.size() - 1));
-  if (sv(sv.size() - 1) < 1e-9 * sv(0)) return false;
-  l = svd.solve(b).head<3>();
-  for (int it = 0; it < 20; ++it) {
-    Eigen::MatrixXd J(n, 3);
-    Eigen::VectorXd e(n);
-    for (int i = 0; i < n; ++i) {
-      const gtsam::Vector3 d = l - p[i];
-      J.row(i) = (d / d.norm()).transpose();
-      e(i) = d.norm() - z[i];
-    }
-    const gtsam::Vector3 dl = J.colPivHouseholderQr().solve(-e);
-    l += dl;
-    rms = std::sqrt(e.squaredNorm() / n);
-    if (dl.norm() < 1e-4) break;
-  }
-  return true;
-}
-
 // ============================================================================
 // Main
 // ============================================================================
@@ -521,8 +529,10 @@ int main(int argc, char** argv) {
   const std::string tag = mode_tag[static_cast<int>(opts.mode)];
 
   Data d = load_data(opts.data_dir, opts.cs_offset, opts.uwb_offset,
-                     opts.cs_raw ? "cs_raw.csv" : "cs.csv",
-                     opts.cs_raw && opts.cs_resolved);
+                     !opts.cs_file.empty() ? opts.cs_file.c_str()
+                     : opts.cs_raw         ? "cs_raw.csv"
+                                           : "cs.csv",
+                     opts.cs_raw && opts.cs_resolved, opts.cs_min_coh);
   for (auto& e : d.ev)
     if (e.src == Src::Head) e.z(0) -= deg2rad(opts.heading_offset_deg);
   const double g = normal_gravity_wgs84(deg2rad(opts.latitude_deg),
@@ -539,6 +549,20 @@ int main(int argc, char** argv) {
   if (opts.start > t_static_end)
     printf("Note: start %.1f s is after the static window (%.1f s)\n",
            opts.start, t_static_end);
+  if (opts.level_at_start) {
+    Eigen::Vector3d fs = Eigen::Vector3d::Zero();
+    int n = 0;
+    for (size_t i = 0; i < d.t.size(); ++i)
+      if (d.t[i] >= opts.start && d.t[i] < opts.start + 3.0) {
+        fs += d.f[i];
+        ++n;
+      }
+    fs /= n;
+    roll0 = std::atan2(-fs(1), -fs(2));
+    pitch0 = std::atan2(fs(0), std::hypot(fs(1), fs(2)));
+    printf("Levelling at start (%d samples): roll %.2f pitch %.2f deg\n", n,
+           roll0 * 180 / M_PI, pitch0 * 180 / M_PI);
+  }
 
   // Initial yaw: mean dual-antenna heading over [start - 10, start], minus
   // the baseline yaw in the body frame.
@@ -640,7 +664,22 @@ int main(int argc, char** argv) {
   auto pose_prior = gtsam::noiseModel::Diagonal::Sigmas(
       (gtsam::Vector(6) << deg2rad(2), deg2rad(2), deg2rad(5), 0.5, 0.5, 1.0)
           .finished());
-  auto vel_prior = gtsam::noiseModel::Isotropic::Sigma(3, 0.1);
+  Eigen::Vector3d v0 = Eigen::Vector3d::Zero();
+  if (opts.v0_gnss) {
+    const Event *a = nullptr, *b = nullptr;
+    for (const auto& e : d.ev)
+      if (e.src == Src::Gnss && e.t >= opts.start - 1.0 && e.t <= opts.start + 1.0) {
+        if (!a) a = &e;
+        b = &e;
+      }
+    if (!a || b->t - a->t < 0.5) {
+      std::cerr << "--v0-gnss: no GNSS samples around the start\n";
+      return 1;
+    }
+    v0 = (b->z - a->z) / (b->t - a->t);
+    printf("Initial velocity from GNSS: [%.2f %.2f %.2f] m/s\n", v0(0), v0(1), v0(2));
+  }
+  auto vel_prior = gtsam::noiseModel::Isotropic::Sigma(3, opts.v0_gnss ? 0.3 : 0.1);
   // Bias prior after the static calibration (run_bledar defaults): gyro
   // 4 deg/h, accel x/y 50 mg, accel z 0.01 m/s^2.
   auto bias_prior = gtsam::noiseModel::Diagonal::Sigmas(
@@ -666,10 +705,10 @@ int main(int argc, char** argv) {
     gtsam::Values values;
     gtsam::FixedLagSmoother::KeyTimestampMap ts;
     graph.addPrior(X(0), pose0, pose_prior);
-    graph.addPrior(V(0), gtsam::Vector3::Zero().eval(), vel_prior);
+    graph.addPrior(V(0), v0, vel_prior);
     graph.addPrior(B(0), bias0, bias_prior);
     values.insert(X(0), pose0);
-    values.insert(V(0), gtsam::Vector3::Zero().eval());
+    values.insert(V(0), v0);
     values.insert(B(0), bias0);
     ts[X(0)] = ts[V(0)] = ts[B(0)] = d.t[i0];
     smoother.update(graph, values, ts);
@@ -722,23 +761,40 @@ int main(int argc, char** argv) {
   const bool gate_cs = opts.cs_gate > 0.0;
   const double kAliasPeriod = 299792458.0 / (2.0 * 1e6);  // CS, df = 1 MHz
   struct PendingCs { double z; gtsam::Point3 p; int ch; bool known; };
-  size_t n_cs_rejected = 0;
-  // --estimate-beacons: CS ranges of the GNSS phase (link, range) not yet
-  // tied to a position, ranges with the GNSS-aided position, and the
-  // reflectors that have a state L(l).
+  size_t n_cs_rejected = 0, n_cs_fast = 0;
+  // --estimate-beacons: reflector states L(1..5) from the start, with a weak
+  // prior at the initial guess.
   const bool est_bcn = opts.estimate_beacons && opts.mode == Mode::Cs;
-  std::vector<std::pair<int, double>> bcn_pending;
-  std::vector<std::vector<gtsam::Point3>> bcn_p(6);
-  std::vector<std::vector<double>> bcn_z(6);
-  bool bcn_init = false, bcn_have[6] = {false, false, false, false, false, false};
   double t_bcn_out = -1e300;
-  std::ofstream bcn_out, bcn_init_out;
+  std::ofstream bcn_out;
   if (est_bcn) {
     bcn_out.open(opts.output_dir + "beacons_" + tag + ".csv");
     bcn_out << "time,link,n,e,d,s_n,s_e,s_d\n";
-    // Initial guess of each reflector (trilateration at the handover).
-    bcn_init_out.open(opts.output_dir + "beacons_init_" + tag + ".csv");
-    bcn_init_out << "link,n,e,d,range_rms,n_ranges\n";
+    std::ofstream bcn_init_out(opts.output_dir + "beacons_init_" + tag + ".csv");
+    bcn_init_out << "link,n,e,d\n";
+    std::mt19937 rng(opts.beacon_seed);
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+    auto bcn_prior =
+        gtsam::noiseModel::Isotropic::Sigma(3, opts.beacon_prior_sigma);
+    gtsam::NonlinearFactorGraph g0;
+    gtsam::Values v0;
+    gtsam::FixedLagSmoother::KeyTimestampMap ts0;
+    for (int l = 1; l <= 5; ++l) {
+      gtsam::Point3 pl = d.t_rn;
+      if (opts.beacon_random) {
+        const double r = opts.beacon_radius * std::sqrt(u(rng));
+        const double a = 2.0 * M_PI * u(rng);
+        pl += gtsam::Point3(r * std::cos(a), r * std::sin(a), 0.0);
+      }
+      printf("Beacon R%d initial guess [%.2f %.2f %.2f]\n", l, pl.x(), pl.y(),
+             pl.z());
+      bcn_init_out << l << "," << pl.x() << "," << pl.y() << "," << pl.z()
+                   << "\n";
+      v0.insert(L(l), pl);
+      g0.addPrior(L(l), pl, bcn_prior);
+      ts0[L(l)] = d.t[i0];
+    }
+    smoother.update(g0, v0, ts0);
   }
 
   for (size_t idx = i0 + 1; idx < d.t.size() && d.t[idx] <= opts.end; ++idx) {
@@ -751,34 +807,6 @@ int main(int argc, char** argv) {
     std::vector<PendingCs> pending_cs;
     std::vector<std::pair<Src, int>> meas_id;
     const bool aided = t >= opts.handover;
-    if (est_bcn && aided && !bcn_init) {
-      // Handover: initialise the reflectors from the GNSS-phase ranges.
-      bcn_init = true;
-      gtsam::NonlinearFactorGraph g0;
-      gtsam::Values v0;
-      gtsam::FixedLagSmoother::KeyTimestampMap ts0;
-      printf("Beacon initialisation at t=%.2f s\n", t);
-      for (int l = 1; l <= 5; ++l) {
-        gtsam::Point3 pl;
-        double rms = 0.0;
-        printf("  R%d:\n", l);
-        if (!trilaterate(bcn_p[l], bcn_z[l], pl, rms)) {
-          printf("    not initialised (too few ranges or degenerate)\n");
-          continue;
-        }
-        printf("    init [%.2f %.2f %.2f], range rms %.2f m\n", pl.x(), pl.y(),
-               pl.z(), rms);
-        bcn_init_out << l << "," << pl.x() << "," << pl.y() << "," << pl.z()
-                     << "," << rms << "," << bcn_p[l].size() << "\n";
-        bcn_have[l] = true;
-        v0.insert(L(l), pl);
-        ts0[L(l)] = t;
-        for (size_t i = 0; i < bcn_p[l].size(); ++i)
-          g0.add(BeaconRangeFactor(L(l), bcn_p[l][i], bcn_z[l][i],
-                                   robust(cs_base)));
-      }
-      smoother.update(g0, v0, ts0);
-    }
     // gnss mode: inside the on part of the cycle after the handover?
     const bool gnss_on =
         opts.mode == Mode::Gnss && aided &&
@@ -803,8 +831,8 @@ int main(int argc, char** argv) {
         else if (e.src == Src::Head && !opts.no_heading)
           meas.add(HeadingFactor(key, z, baseline_b, head_noise));
         else if (est_bcn && e.src == Src::Cs) {
-          bcn_pending.emplace_back(e.ch, z);
-          continue;
+          using RgL = gtsam::RangeFactor<gtsam::Pose3, gtsam::Point3>;
+          meas.add(RgL(key, L(e.ch), z, robust(cs_base)));
         } else continue;
         n_used[static_cast<int>(e.src)]++;
         continue;
@@ -813,6 +841,19 @@ int main(int argc, char** argv) {
       using El = parnav::ElevationFactor<gtsam::Pose3>;
       using Rg = parnav::RangeFactor<gtsam::Pose3>;
       const bool df_mode = opts.mode == Mode::DfCs || opts.mode == Mode::DfBaro;
+      if (e.src == Src::Cs && opts.cs_max_vr > 0.0 &&
+          (opts.mode == Mode::Cs || (opts.mode == Mode::DfCs && e.ch == opts.dfcs_link))) {
+        // Radial speed to the reflector from the last estimate.
+        static const int anchor_of_link[6] = {0, 4, 3, 5, 2, 1};
+        const gtsam::Point3 pl = opts.mode == Mode::DfCs && e.ch == 5
+                                     ? d.t_rn
+                                     : d.anchors[anchor_of_link[e.ch] - 1];
+        const Eigen::Vector3d dp = prev_state.position() - pl;
+        if (std::abs(prev_state.velocity().dot(dp)) >= opts.cs_max_vr * dp.norm()) {
+          ++n_cs_fast;
+          continue;
+        }
+      }
       const double k_gs = tier((prev_state.position() - d.t_rn).norm());
       if (df_mode && e.src == Src::DfAz) {
         const auto nb = sigma1(deg2rad(opts.df_az_sigma_deg) * k_gs);
@@ -843,7 +884,6 @@ int main(int argc, char** argv) {
         meas.add(Rg(key, robust(nb), z, pl, d.R_rn));
         meas_plain.add(Rg(key, nb, z, pl, d.R_rn));
       } else if (est_bcn && e.src == Src::Cs) {
-        if (!bcn_have[e.ch]) continue;
         using RgL = gtsam::RangeFactor<gtsam::Pose3, gtsam::Point3>;
         meas.add(RgL(key, L(e.ch), z, robust(cs_base)));
         meas_plain.add(RgL(key, L(e.ch), z, cs_base));
@@ -882,8 +922,8 @@ int main(int argc, char** argv) {
     values.insert(V(k), pred.v());
     values.insert(B(k), prev_bias);
     ts[X(k)] = ts[V(k)] = ts[B(k)] = t;
-    for (int l = 1; l <= 5; ++l)
-      if (bcn_have[l]) ts[L(l)] = t;  // never marginalised
+    if (est_bcn)
+      for (int l = 1; l <= 5; ++l) ts[L(l)] = t;  // never marginalised
     try {
       if (!meas_plain.empty() || !pending_cs.empty()) {
         // Predicted pose and covariance (no measurement at k yet) -> NIS.
@@ -953,18 +993,9 @@ int main(int argc, char** argv) {
       prev_bias = result.at<gtsam::imuBias::ConstantBias>(B(k));
       write_row(t, prev_state, prev_bias, smoother.marginalCovariance(X(k)),
                 smoother.marginalCovariance(V(k)), aided);
-      if (est_bcn && !bcn_init) {
-        // GNSS phase: tie the kept CS ranges to the GNSS-aided position.
-        for (const auto& c : bcn_pending) {
-          bcn_p[c.first].push_back(prev_state.position());
-          bcn_z[c.first].push_back(c.second);
-        }
-        bcn_pending.clear();
-      }
-      if (est_bcn && bcn_init && t - t_bcn_out >= 1.0) {
+      if (est_bcn && t - t_bcn_out >= 1.0) {
         t_bcn_out = t;
         for (int l = 1; l <= 5; ++l) {
-          if (!bcn_have[l]) continue;
           const gtsam::Point3 pl = result.at<gtsam::Point3>(L(l));
           const gtsam::Vector3 sl =
               smoother.marginalCovariance(L(l)).diagonal().cwiseSqrt();
@@ -983,6 +1014,8 @@ int main(int argc, char** argv) {
       printf("t=%.1f p=[%.1f %.1f %.1f]\n", t, prev_state.position().x(),
              prev_state.position().y(), prev_state.position().z());
   }
+  if (opts.cs_max_vr > 0.0)
+    printf("CS radial speed >= %.1f m/s: %zu rejected\n", opts.cs_max_vr, n_cs_fast);
   if (gate_cs) printf("CS gate %.2f: %zu accepted, %zu rejected\n", opts.cs_gate,
                       n_used[static_cast<int>(Src::Cs)], n_cs_rejected);
   printf("Mode %s: %d keyframes. Used: gnss %zu, head %zu, df %zu, cs %zu, "

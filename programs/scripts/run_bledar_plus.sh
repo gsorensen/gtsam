@@ -2,8 +2,12 @@
 # Run run_bledar_plus on the 2026-11-03 data set (T9) and make the paper files.
 #
 # Cases (times are drone Sentiboard TOV [s]):
-#   Flight 2: start 10 s before take-off (1053.4 s), 150 s GNSS, handover at
-#             1193 s, end 1700 s. DF+CS and DF+baro.
+#   Flight 2: three sub-flights (data/f2a, f2b, f2c; take-off 1054.4, 1360.4
+#             and 1711.4 s, 1 m / 5 s rule as flights 3 and 4). Start 10 s
+#             before take-off, 150 s GNSS, then aided to the landing (1293.4,
+#             1688.4 and 1969.4 s, t9_subflights as the usable_t9 report).
+#             DF+CS and DF+baro. The drone moves and stands at
+#             another tilt at the start: --v0-gnss and --level-at-start.
 #   Flight 4: start 50 s before take-off (286.1 s), handover at take-off.
 #             Group 4s to the end of the R5 CS (561 s), group 4l to the end
 #             of the log (DF+CS with R1). DF+CS, CS and UWB multilateration.
@@ -58,6 +62,18 @@ UWO4=1.465,1.253,1.576,1.534,1.241   # UWB anchors 1..5 [m]
 # (median residual against the flight 5 RTK, in-sample).
 CSO5=2.905,2.996,2.075,2.190,3.768
 UWO5=1.429,1.299,1.662,1.565,1.283
+# Flight 3 (MC landing): the R5 CS (at the DF array) has data only until
+# 694 s. CS 1.19 m, offsets: median residual against the flight 3 RTK from
+# the handover (in-sample, make_f3_synthetic_cs.m). Two DF+CS variants:
+#   3     DF + CS to R3 (the reflector with the most ranges, --dfcs-link 3),
+#         and CS multilateration;
+#   3syn  DF + a synthetic R5 range (data/f3/cs_synth.csv): RTK range to the
+#         array plus the R3 residual minus its median, offset 0.
+# Flight 3 CS multilateration uses Geman-McClure c = 3: CS stops for most
+# of 960-1100 s near the top (230-308 m, HDOP 15-20). With c = 1 the
+# kernel then rejects all ranges and the run diverges (11 km); c >= 2
+# recovers (c = 3: horizontal RMSE 10 m).
+CSO3=2.741,2.644,2.192,2.477,3.613
 Z=0,0,0,0,0
 # group flight mode start handover end az_deg el_deg cs uwb cs_offsets
 # uwb_offsets extra (options joined with +, - for none). Results go to
@@ -67,8 +83,12 @@ Z=0,0,0,0,0
 #   4l  full flight: DF+CS with R1 (the reflector with the most CS data,
 #       --dfcs-link 1), CS and UWB multilateration.
 CASES=(
-  "2 2 dfcs 1043 1193 1700 5 5 3.0 0.24 0,0,0,0,2.57 $Z --cs-raw+--cs-gate+6.63"
-  "2 2 dfbaro 1043 1193 1700 5 5 3.0 0.24 $Z $Z --baro-sigma+1"
+  "2a 2a dfcs 1044.37 1194.37 1293.37 5 5 3.0 0.24 0,0,0,0,2.57 $Z --cs-raw+--cs-gate+6.63+--v0-gnss+--level-at-start"
+  "2a 2a dfbaro 1044.37 1194.37 1293.37 5 5 3.0 0.24 $Z $Z --baro-sigma+1+--v0-gnss+--level-at-start"
+  "2b 2b dfcs 1350.37 1500.37 1688.37 5 5 3.0 0.24 0,0,0,0,2.57 $Z --cs-raw+--cs-gate+6.63+--v0-gnss+--level-at-start"
+  "2b 2b dfbaro 1350.37 1500.37 1688.37 5 5 3.0 0.24 $Z $Z --baro-sigma+1+--v0-gnss+--level-at-start"
+  "2c 2c dfcs 1701.37 1851.37 1969.37 5 5 3.0 0.24 0,0,0,0,2.57 $Z --cs-raw+--cs-gate+6.63+--v0-gnss+--level-at-start"
+  "2c 2c dfbaro 1701.37 1851.37 1969.37 5 5 3.0 0.24 $Z $Z --baro-sigma+1+--v0-gnss+--level-at-start"
   "4s 4 dfcs 236 286 561 5 5 1.27 0.24 $CSO4 $UWO4 -"
   "4s 4 cs 236 286 561 5 5 1.27 0.24 $CSO4 $UWO4 -"
   "4s 4 uwb 236 286 561 5 5 1.27 0.24 $CSO4 $UWO4 -"
@@ -78,6 +98,9 @@ CASES=(
   "5 5 dfcs 107.19 157.19 1e12 5 5 1.30 0.29 $CSO5 $UWO5 -"
   "5 5 cs 107.19 157.19 1e12 5 5 1.30 0.29 $CSO5 $UWO5 -"
   "5 5 uwb 107.19 157.19 1e12 5 5 1.30 0.29 $CSO5 $UWO5 -"
+  "3 3 dfcs 466.54 516.54 1e12 5 5 1.19 0.24 $CSO3 $Z --dfcs-link+3"
+  "3 3 cs 466.54 516.54 1e12 5 5 1.19 0.24 $CSO3 $Z --gm-c+3"
+  "3syn 3 dfcs 466.54 516.54 1e12 5 5 1.19 0.24 $Z $Z --cs-file+cs_synth.csv"
 )
 PLOT=()
 for c in "${CASES[@]}"; do
