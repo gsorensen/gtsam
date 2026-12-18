@@ -16,12 +16,12 @@
 #
 # Settings (environment):
 #   MC_RUNS  Monte Carlo runs (default 100)
-#   ROOT     result folder (default /Volumes/T9/TAES/sim2_v3, the paper version)
+#   ROOT     result folder (default /Volumes/T9/TAES/sim2_v4, the paper version)
 #   OVERWRITE=1  allow a run into a ROOT that already has results
 set -euo pipefail
 
 MC_RUNS="${MC_RUNS:-100}"
-ROOT="${ROOT:-/Volumes/T9/TAES/sim2_v3}"
+ROOT="${ROOT:-/Volumes/T9/TAES/sim2_v4}"
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SMOOTHER="$REPO/_build/programs/LongRangeFixedLagSmoother"

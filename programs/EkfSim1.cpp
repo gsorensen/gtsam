@@ -10,7 +10,9 @@
  *           v additive in the nav frame; with the MEKF attitude reset
  *           Jacobian I - 0.5 [dtheta]x.
  *   liekf : left-invariant error, X = X_hat * Exp(xi) on SE_2(3) (Barrau and
- *           Bonnabel, with the biases appended); no reset Jacobian.
+ *           Bonnabel, with the biases appended); full-order reset Jacobian
+ *           blkdiag(J_r(dxi), I_6) (Maurer et al. 2025, eq. 32), off with
+ *           --reset off.
  * State order [theta, p, v, b_acc, b_gyro] (liekf: [theta, rho, nu, ...]).
  * The transition and noise Jacobians are central differences of the discrete
  * dynamics in the error chart of each filter; IMU white noise enters through
@@ -25,6 +27,7 @@
  *
  * Usage: EkfSim1 --filter {eskf|liekf} --input <csv> --output <csv>
  *                --run <n> --init-att-sigma r,p,y [--gnss-sigma h,v]
+ *                [--reset {on|off}]
  */
 #include <gtsam/navigation/NavState.h>
 #include <gtsam/navigation/NavStateImuEKF.h>
@@ -90,6 +93,22 @@ Vec15 local(Filter f, const State& a, const State& b) {
   return d;
 }
 
+/// Covariance reset after s <- retract(s, dx): P <- G P G^T with
+/// G = d local(s+, retract(s, dx + e)) / de at e = 0.
+///   eskf : MEKF attitude reset I - 0.5 [dtheta]x (Sola, first order).
+///   liekf: blkdiag(J_r(dxi), I_6), J_r the right Jacobian of SE_2(3).
+Mat15 reset_jacobian(Filter f, const Vec15& dx) {
+  Mat15 G = Mat15::Identity();
+  if (f == Filter::ESKF) {
+    G.block<3, 3>(0, 0) -= 0.5 * gtsam::skewSymmetric(dx.segment<3>(0));
+  } else {
+    gtsam::Matrix9 Jr;
+    NavState::Expmap(dx.head<9>(), Jr);
+    G.topLeftCorner<9, 9>() = Jr;
+  }
+  return G;
+}
+
 /// One IMU step: debiased increment, gravity and autonomous flow.
 State propagate(const State& s, const Vector3& omega, const Vector3& f,
                 const Vector3& g, double dt) {
@@ -134,6 +153,7 @@ int main(int argc, char* argv[]) {
   int run = 1;
   Vector3 att_sigma_deg = Vector3::Zero();
   double gnss_h = 1.5, gnss_v = 3.0;
+  bool liekf_reset = true;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     auto next = [&]() -> std::string {
@@ -162,10 +182,15 @@ int main(int argc, char* argv[]) {
         std::cerr << "--gnss-sigma expects h,v [m]\n";
         return 1;
       }
+    } else if (a == "--reset") {
+      const std::string v = next();
+      if (v == "on") liekf_reset = true;
+      else if (v == "off") liekf_reset = false;
+      else { std::cerr << "Unknown --reset " << v << "\n"; return 1; }
     } else {
       std::cerr << "Usage: EkfSim1 --filter {eskf|liekf} --input <csv> "
                    "--output <csv> --run <n> --init-att-sigma r,p,y "
-                   "[--gnss-sigma h,v]\n";
+                   "[--gnss-sigma h,v] [--reset {on|off}]\n";
       return 1;
     }
   }
@@ -287,10 +312,9 @@ int main(int argc, char* argv[]) {
       const Mat15 IKH = Mat15::Identity() - K * H;
       P = IKH * P * IKH.transpose() + K * R_gnss * K.transpose();
       s = retract(filter, s, dx);
-      if (filter == Filter::ESKF) {  // MEKF reset (compute_correction)
-        Mat15 Gr = Mat15::Identity();
-        Gr.block<3, 3>(0, 0) -= 0.5 * gtsam::skewSymmetric(dx.segment<3>(0));
-        P = Gr * P * Gr.transpose();
+      if (filter == Filter::ESKF || liekf_reset) {
+        const Mat15 G = reset_jacobian(filter, dx);
+        P = G * P * G.transpose();
       }
     }
 

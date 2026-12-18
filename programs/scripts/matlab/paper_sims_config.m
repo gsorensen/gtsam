@@ -7,8 +7,8 @@ function C = paper_sims_config()
 
 % ------------------------------ Paths -------------------------------
 % Result folders of the paper versions (make_paper_outputs default).
-C.root.sim1 = '/Volumes/T9/TAES/sim1_v6';
-C.root.sim2 = '/Volumes/T9/TAES/sim2_v3';
+C.root.sim1 = '/Volumes/T9/TAES/sim1_v7';
+C.root.sim2 = '/Volumes/T9/TAES/sim2_v4';
 % Generator scripts (parnav_ins_simulator), for the clean run of the profile
 % and path figures.
 C.sim_dir = '/Users/ghms/ws/ntnu/parnav_ins_simulator/ins_mekf';

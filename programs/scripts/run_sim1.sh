@@ -15,7 +15,7 @@
 #
 # Settings (environment):
 #   MC_RUNS  Monte Carlo runs (default 100)
-#   ROOT     result folder (default /Volumes/T9/TAES/sim1_v6, the paper version)
+#   ROOT     result folder (default /Volumes/T9/TAES/sim1_v7, the paper version)
 #   LAGS     smoother lags [s] (default "2 5")
 #   INITS    initial attitude sigmas r,p,y [deg] (default "2,2,2 2,2,90")
 #   FILTERS  filters to run (default "gtsam brossard ours vanloan eskf liekf");
@@ -24,7 +24,7 @@
 set -euo pipefail
 
 MC_RUNS="${MC_RUNS:-100}"
-ROOT="${ROOT:-/Volumes/T9/TAES/sim1_v6}"
+ROOT="${ROOT:-/Volumes/T9/TAES/sim1_v7}"
 LAGS="${LAGS:-2 5}"
 INITS="${INITS:-2,2,2 2,2,90}"
 FILTERS="${FILTERS:-gtsam brossard ours vanloan eskf liekf}"

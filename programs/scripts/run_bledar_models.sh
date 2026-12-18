@@ -10,7 +10,7 @@
 #   eskf     : MEKF of ins_mekf (run_eskf_bledar.m, as_is), c = -1
 # x IMU rate (2 kHz STIM300 data; 100 Hz by coning/sculling aggregation)
 # x one outage per run at each window start in WINDOWS, for each length in
-#   LENS; with AIDING=pars also one run without outage (case "full").
+#   LENS; with AIDING=pars or FULL=1 also one run without outage (case "full").
 # PARS: the smoother uses its default robust kernel (Geman-McClure); the
 # EKFs reject a PARS measurement by the natural test (chi-square, 95 %).
 # The smoother logs the run_bledar coast approximation in the outage; the
@@ -19,11 +19,12 @@
 # inputs are the same for all models.
 # Output: ROOT/hz<rate>_t<t0>_len<len>/<model>.csv, cut to [t0 - PRE,
 # t0 + len + POST] (100 Hz rows), ROOT/hz<rate>_full/<model>.csv from the
-# PARS switch time - PRE (AIDING=pars), and ROOT/logs.
+# PARS switch time - PRE (AIDING=pars) or from the start (GNSS), and ROOT/logs.
 #
 # Environment: AIDING (gnss or pars, default gnss), ROOT (default
 # /Volumes/T9/TAES/bledar_models; bledar_pars_models for pars), RATES (default
 # "2000 100"), WINDOWS (default "815 1050 1110"), LENS (default "30 45 60"),
+# FULL (1: add the case "full" with GNSS aiding; WINDOWS="" for this case only),
 # PRE/POST (default 60/30), JOBS (default 4), INIT_SIG (default 5,5,10).
 set -euo pipefail
 
@@ -32,7 +33,6 @@ BIN="$REPO/_build/programs/run_bledar"
 EKF="$REPO/_build/programs/EkfBledar"
 SIM_DIR="${SIM_DIR:-/Users/ghms/ws/ntnu/parnav_ins_simulator/ins_mekf}"
 MATLAB="${MATLAB:-/Applications/MATLAB_R2025b.app/bin/matlab}"
-PY="$REPO/.venv/bin/python"
 AIDING="${AIDING:-gnss}"
 if [[ "$AIDING" == pars ]]; then
   ROOT="${ROOT:-/Volumes/T9/TAES/bledar_pars_models}"
@@ -40,7 +40,7 @@ else
   ROOT="${ROOT:-/Volumes/T9/TAES/bledar_models}"
 fi
 RATES="${RATES:-2000 100}"
-WINDOWS="${WINDOWS:-815 1050 1110}"
+WINDOWS="${WINDOWS-815 1050 1110}"  # empty: no outage cases
 LENS="${LENS:-30 45 60}"
 PRE="${PRE:-60}"
 POST="${POST:-30}"
@@ -54,7 +54,7 @@ COMMON=(--init-attitude static --init-att-sigma "$INIT_SIG" --inflight-offset "$
 SWITCH=400  # run_bledar default PARS switch time [s]
 CASES=()
 for t0 in $WINDOWS; do for len in $LENS; do CASES+=("$t0:$len"); done; done
-[[ "$AIDING" == pars ]] && CASES+=("full")
+[[ "$AIDING" == pars || "${FULL:-0}" == 1 ]] && CASES+=("full")
 mkdir -p "$ROOT/logs"
 
 flags_of() {
@@ -67,13 +67,8 @@ flags_of() {
 }
 
 cut_window() {  # cut_window <csv> <t0> <len>: keep [t0 - PRE, t0 + len + POST]
-  "$PY" - "$1" "$2" "$3" "$PRE" "$POST" <<'EOF'
-import sys
-import pandas as pd
-f, t0, ln, pre, post = sys.argv[1], *map(float, sys.argv[2:])
-d = pd.read_csv(f)
-d[(d.t >= t0 - pre) & (d.t <= t0 + ln + post)].to_csv(f, index=False)
-EOF
+  awk -F, -v a="$(($2 - PRE))" -v b="$(($2 + $3 + POST))" \
+    'NR == 1 || ($1 >= a && $1 <= b)' "$1" > "$1.tmp" && mv "$1.tmp" "$1"
 }
 
 EMAN="$ROOT/eskf_manifest.tsv"; : > "$EMAN"
@@ -82,6 +77,7 @@ for hz in $RATES; do
   for case in "${CASES[@]}"; do
     if [[ "$case" == full ]]; then
       tag="hz${hz}_full"; t0=$SWITCH; len=2000
+      [[ "$AIDING" == pars ]] || t0=$PRE  # GNSS: keep from the start
       args=("${COMMON[@]}" --imu-decimate "$dec" --output-stride "$stride")
     else
       t0="${case%:*}"; len="${case#*:}"; tag="hz${hz}_t${t0}_len${len}"
